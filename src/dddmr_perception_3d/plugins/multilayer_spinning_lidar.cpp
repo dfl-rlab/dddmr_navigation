@@ -30,6 +30,7 @@
 */
 #include <perception_3d/multilayer_spinning_lidar.h>
 #include <unordered_set>
+#include <stdexcept>
 #include <algorithm>
 #include <omp.h>
 #include <cmath>
@@ -129,6 +130,12 @@ void MultiLayerSpinningLidar::onInitialize()
   node_->get_parameter(name_ + ".marking_minimum_height", marking_minimum_height_);
   RCLCPP_INFO(node_->get_logger().get_child(name_), "marking_minimum_height: %.2f", marking_minimum_height_);
   
+  // Zero keeps existing configurations unrestricted by a radial marking limit.
+  marking_max_range_ = node_->declare_parameter<double>(name_ + ".marking_max_range", 0.0);
+  if (!std::isfinite(marking_max_range_) || marking_max_range_ < 0.0) {
+    throw std::invalid_argument(name_ + ".marking_max_range must be finite and nonnegative");
+  }
+
   node_->declare_parameter(name_ + ".perception_window_size", rclcpp::ParameterValue(0.0));
   node_->get_parameter(name_ + ".perception_window_size", perception_window_size_);
   RCLCPP_INFO(node_->get_logger().get_child(name_), "perception_window_size: %.2f", perception_window_size_);
@@ -175,6 +182,13 @@ void MultiLayerSpinningLidar::onInitialize()
   
   if(!is_local_planner_){
     
+    if(node_->declare_parameter<bool>(name_ + ".publish_fov_markers", false)){
+      pub_marking_fov_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
+          pre_topic_name + "/marking_fov", 1);
+      pub_clearing_fov_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
+          pre_topic_name + "/clearing_fov", 1);
+    }
+
     pub_marked_voxel_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(pre_topic_name + "/marked_voxel", 2);
     pub_current_window_marking_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(pre_topic_name + "/current_window_marking", 2);
     pub_current_projected_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(pre_topic_name + "/current_projected", 2);
@@ -325,6 +339,16 @@ void MultiLayerSpinningLidar::cbSensor(const sensor_msgs::msg::PointCloud2::Shar
     pcl::toROSMsg(*pcl_msg_, ros_pc2_msg);
     pub_current_observation_->publish(ros_pc2_msg);
   }
+  if(pub_marking_fov_ && (pub_marking_fov_->get_subscription_count() ||
+                          pub_clearing_fov_->get_subscription_count())){
+    // Use the transforms captured with this observation, even if another scan arrives.
+    const Eigen::Isometry3d base_in_map = tf2::transformToEigen(trans_gbl2b_);
+    const auto sensor_in_map = trans_gbl2s_;
+    const bool sparse_observation = pcl_msg_->size() <= 5;
+    lock.unlock();
+    publishFovMarkers(base_in_map, sensor_in_map, sparse_observation);
+  }
+
 }
 
 void MultiLayerSpinningLidar::updateLethalPointCloud(){
@@ -398,8 +422,12 @@ void MultiLayerSpinningLidar::updateDGraphInWindow(const geometry_msgs::msg::Tra
   pct_marking_->updateDGraph(centroids_for_dgraph, idx_ground_filtered, projected_cloud_clusters_);
 }
 
-void MultiLayerSpinningLidar::convertPclMsgToGbl(geometry_msgs::msg::TransformStamped* trans_gbl2b_out){
+void MultiLayerSpinningLidar::convertPclMsgToGbl(geometry_msgs::msg::TransformStamped* trans_gbl2b_out,
+                                               Eigen::Vector3d* sensor_origin_out){
   std::unique_lock<std::recursive_mutex> lock(shared_data_->ground_kdtree_cb_mutex_);
+  if (sensor_origin_out) {
+    *sensor_origin_out = trans_gbl2s_af3_.translation();
+  }
   if(trans_gbl2b_out != nullptr){
     *trans_gbl2b_out = trans_gbl2b_;
   }
@@ -435,7 +463,8 @@ void MultiLayerSpinningLidar::selfMark(){
 
   //@ Transform into global frame (locks ground_kdtree_cb_mutex_ during conversion and unlocks on return)
   geometry_msgs::msg::TransformStamped trans_gbl2b_local;
-  convertPclMsgToGbl(&trans_gbl2b_local);
+  Eigen::Vector3d sensor_origin;
+  convertPclMsgToGbl(&trans_gbl2b_local, &sensor_origin);
   if(observation_clear_){
     updateDGraphInWindow(trans_gbl2b_local);
     return;
@@ -537,10 +566,7 @@ void MultiLayerSpinningLidar::selfMark(){
       transformToPlaneEquation(trans_gbl2b_local, coefficients, Eigen::Vector3d::UnitZ());
       //@ store the cluster in marking
       //@ consider rounding problem, we have to convert the centroid coordinate back by resolution
-      pcl::PointXYZ voxelized_centroid;
-      voxelized_centroid.x = int(centroid.x/resolution_) * resolution_;
-      voxelized_centroid.y = int(centroid.y/resolution_) * resolution_;
-      voxelized_centroid.z = int(centroid.z/height_resolution_) * height_resolution_;
+      const auto voxelized_centroid = markingFovPoint(centroid);
 
       //@ push_back centroid since it is used to represent the cluster
       pcl::PointXYZ pt_centroid;
@@ -548,7 +574,8 @@ void MultiLayerSpinningLidar::selfMark(){
       //pcl_msg_gbl_->push_back(pt_centroid);
       cloud_cluster->push_back(centroid);
 
-      if(isinLidarObservation(voxelized_centroid)){
+      if(withinMarkingRange(centroid.getVector3fMap().cast<double>(), sensor_origin) &&
+         isinLidarObservation(voxelized_centroid)){
         PointXYZU64 p64;
         p64.x = centroid.x; p64.y=centroid.y; p64.z=centroid.z;
         std::unique_lock<std::recursive_mutex> dgraph_lock(dgraph_mutex_);
@@ -888,19 +915,38 @@ void MultiLayerSpinningLidar::getCastingPointCloud(pcl::PointXYZ& cluster_center
   */
 }
 
-bool MultiLayerSpinningLidar::isinLidarObservation(pcl::PointXYZ& pc){
+bool MultiLayerSpinningLidar::withinMarkingRange(
+    const Eigen::Vector3d& centroid, const Eigen::Vector3d& sensor_origin) const {
+  return marking_max_range_ == 0.0 ||
+         (centroid - sensor_origin).squaredNorm() <= marking_max_range_ * marking_max_range_;
+}
+
+pcl::PointXYZ MultiLayerSpinningLidar::markingFovPoint(const pcl::PointXYZI& centroid) const {
+  pcl::PointXYZ voxelized_centroid;
+  voxelized_centroid.x = int(centroid.x/resolution_) * resolution_;
+  voxelized_centroid.y = int(centroid.y/resolution_) * resolution_;
+  voxelized_centroid.z = int(centroid.z/height_resolution_) * height_resolution_;
+  return voxelized_centroid;
+}
+
+bool MultiLayerSpinningLidar::isinLidarObservation(const pcl::PointXYZ& pc) const {
+  return isinLidarObservation(pc, trans_gbl2s_);
+}
+
+bool MultiLayerSpinningLidar::isinLidarObservation(
+    const pcl::PointXYZ& pc, const geometry_msgs::msg::TransformStamped& sensor_in_map) const {
   
   //@ Solving vertical distance to sensor plan, so we can compute sin for vertical FOV check
   
-  tf2::Quaternion rotation(trans_gbl2s_.transform.rotation.x, trans_gbl2s_.transform.rotation.y, trans_gbl2s_.transform.rotation.z, trans_gbl2s_.transform.rotation.w);
+  tf2::Quaternion rotation(sensor_in_map.transform.rotation.x, sensor_in_map.transform.rotation.y, sensor_in_map.transform.rotation.z, sensor_in_map.transform.rotation.w);
   tf2::Vector3 vector(0, 0, 1);
   tf2::Vector3 sensor_normal = tf2::quatRotate(rotation, vector);
 
-  double d = -trans_gbl2s_.transform.translation.x*sensor_normal[0]-trans_gbl2s_.transform.translation.y*sensor_normal[1]-trans_gbl2s_.transform.translation.z*sensor_normal[2];
+  double d = -sensor_in_map.transform.translation.x*sensor_normal[0]-sensor_in_map.transform.translation.y*sensor_normal[1]-sensor_in_map.transform.translation.z*sensor_normal[2];
   double p2plane = pc.x*sensor_normal[0]+pc.y*sensor_normal[1]+pc.z*sensor_normal[2]+d;
-  double dx = pc.x-trans_gbl2s_.transform.translation.x;
-  double dy = pc.y-trans_gbl2s_.transform.translation.y; 
-  double dz = pc.z-trans_gbl2s_.transform.translation.z;
+  double dx = pc.x-sensor_in_map.transform.translation.x;
+  double dy = pc.y-sensor_in_map.transform.translation.y;
+  double dz = pc.z-sensor_in_map.transform.translation.z;
   double p2s = sqrt(dx*dx+dy*dy+dz*dz);
   double result = asin (p2plane/p2s) * 180.0 / 3.1415926535;
   if(result<vertical_FOV_bottom_ || result>vertical_FOV_top_)
@@ -912,9 +958,9 @@ bool MultiLayerSpinningLidar::isinLidarObservation(pcl::PointXYZ& pc){
   // Remember, here we are all in global frame
   
   double vx,vy,vz;
-  vx = pc.x - trans_gbl2s_.transform.translation.x;
-  vy = pc.y - trans_gbl2s_.transform.translation.y;
-  vz = pc.z - trans_gbl2s_.transform.translation.z;
+  vx = pc.x - sensor_in_map.transform.translation.x;
+  vy = pc.y - sensor_in_map.transform.translation.y;
+  vz = pc.z - sensor_in_map.transform.translation.z;
   double unit = sqrt(vx*vx + vy*vy + vz*vz);
   
   tf2::Vector3 axis_vector(vx/unit, vy/unit, vz/unit);
@@ -928,11 +974,11 @@ bool MultiLayerSpinningLidar::isinLidarObservation(pcl::PointXYZ& pc){
   //@ We generate vector from sensor to cluster, and set origin by sensor translation, so we get sensor->sensor_pointing_centroid 
   tf2::Transform tf2_gbl2sensor_pointing_clustercentroid;
   tf2_gbl2sensor_pointing_clustercentroid.setRotation(q);
-  tf2_gbl2sensor_pointing_clustercentroid.setOrigin(tf2::Vector3(trans_gbl2s_.transform.translation.x, trans_gbl2s_.transform.translation.y, trans_gbl2s_.transform.translation.z));
+  tf2_gbl2sensor_pointing_clustercentroid.setOrigin(tf2::Vector3(sensor_in_map.transform.translation.x, sensor_in_map.transform.translation.y, sensor_in_map.transform.translation.z));
    
   //@Transform trans_gbl2s_ to tf2 -> Get sensor to global, so that we later can get base_link2gbl * gbl2lastpose
   tf2::Stamped<tf2::Transform> tf2_trans_gbl2s;
-  tf2::fromMsg(trans_gbl2s_, tf2_trans_gbl2s);
+  tf2::fromMsg(sensor_in_map, tf2_trans_gbl2s);
   auto tf2_trans_gbl2s_inverse = tf2_trans_gbl2s.inverse();
   //@ Get sensor to cluster centroid
   tf2::Transform tf2_sensor2sensor_pointing_clustercentroid;
@@ -951,6 +997,276 @@ bool MultiLayerSpinningLidar::isinLidarObservation(pcl::PointXYZ& pc){
   else
     return true;
 
+}
+
+namespace {
+using Marker = visualization_msgs::msg::Marker;
+using MarkerArray = visualization_msgs::msg::MarkerArray;
+
+Marker wireMarker(const std_msgs::msg::Header& header, const std::string& name,
+                  float r, float g, float b, float alpha) {
+  Marker m;
+  m.header = header;
+  m.ns = name;
+  m.type = Marker::LINE_LIST;
+  m.pose.orientation.w = 1.0;
+  m.scale.x = 0.01;
+  m.color.r = r;
+  m.color.g = g;
+  m.color.b = b;
+  m.color.a = alpha;
+  return m;
+}
+
+// Break lines at rejected samples instead of joining across a gap in the FOV.
+template<class Position, class Accept>
+void sampledLine(Marker& marker, int steps, Position position, Accept accept) {
+  geometry_msgs::msg::Point previous;
+  bool previous_visible = false;
+  for (int i = 0; i <= steps; ++i) {
+    const Eigen::Vector3d xyz = position(static_cast<double>(i) / steps);
+    geometry_msgs::msg::Point point;
+    point.x = xyz.x();
+    point.y = xyz.y();
+    point.z = xyz.z();
+    const bool visible = accept(xyz);
+    if (visible && previous_visible) {
+      marker.points.push_back(previous);
+      marker.points.push_back(point);
+    }
+    previous = point;
+    previous_visible = visible;
+  }
+}
+
+Marker surfaceMarker(const Marker& outline, float alpha) {
+  Marker face = outline;
+  face.id = 1;
+  face.type = Marker::TRIANGLE_LIST;
+  face.scale.x = face.scale.y = face.scale.z = 1.0;
+  face.color.a = alpha;
+  return face;
+}
+
+// Tessellate a parametric face. On partial triangles, find the cut on the
+// surface itself so sphere vertices keep the same range even at FOV limits.
+template<class Position, class Accept>
+void sampledSurface(Marker& face, Marker& outline, int nx, int ny,
+                    Position position, Accept accept) {
+  struct Vertex {
+    double u, v;
+    geometry_msgs::msg::Point point;
+    bool visible;
+  };
+  auto sample = [&](double u, double v) {
+    const Eigen::Vector3d xyz = position(u, v);
+    geometry_msgs::msg::Point p;
+    p.x = xyz.x(); p.y = xyz.y(); p.z = xyz.z();
+    return Vertex{u, v, p, accept(xyz)};
+  };
+  auto triangle = [&](const Vertex& a, const Vertex& b, const Vertex& c) {
+    if (!a.visible && !b.visible && !c.visible) return;
+    const Vertex* input[] = {&a, &b, &c};
+    geometry_msgs::msg::Point clipped[4];
+    size_t count = 0;
+    for (int i = 0; i < 3; ++i) {
+      const auto& first = *input[i];
+      const auto& next = *input[(i+1)%3];
+      if (first.visible) clipped[count++] = first.point;
+      if (first.visible == next.visible) continue;
+      Vertex inside = first.visible ? first : next;
+      Vertex outside = first.visible ? next : first;
+      for (int j = 0; j < 7; ++j) {
+        const auto mid = sample((inside.u+outside.u)/2, (inside.v+outside.v)/2);
+        (mid.visible ? inside : outside) = mid;
+      }
+      clipped[count++] = inside.point;
+      outline.points.push_back(inside.point);  // two crossings form one boundary line
+    }
+    for (size_t i = 2; i < count; ++i) {
+      face.points.insert(face.points.end(), {clipped[0], clipped[i-1], clipped[i]});
+    }
+  };
+  std::vector<Vertex> row(nx+1), next(nx+1);
+  for (int y = 0; y <= ny; ++y) {
+    for (int x = 0; x <= nx; ++x)
+      next[x] = sample(double(x)/nx, double(y)/ny);
+    if (y != 0) {
+      for (int x = 0; x < nx; ++x) {
+        triangle(row[x], row[x+1], next[x+1]);
+        triangle(row[x], next[x+1], next[x]);
+      }
+    }
+    row.swap(next);
+  }
+}
+
+template<class Accept>
+void sphereGrid(Marker& marker, Marker* fill, const Eigen::Isometry3d& pose, double radius,
+                const std::vector<double>& elevations, const std::vector<double>& azimuths,
+                Accept accept) {
+  auto point = [&](double az, double el) -> Eigen::Vector3d {
+    az = angles::from_degrees(az);
+    el = angles::from_degrees(el);
+    return pose * Eigen::Vector3d(radius * cos(el) * cos(az),
+                                  radius * cos(el) * sin(az), radius * sin(el));
+  };
+  if (fill) {
+    for (size_t j = 1; j < elevations.size(); ++j) {
+      for (size_t i = 1; i < azimuths.size(); ++i) {
+        const double az0 = azimuths[i-1], el0 = elevations[j-1];
+        const double da = azimuths[i]-az0, de = elevations[j]-el0;
+        sampledSurface(*fill, marker, std::max(2, int(std::ceil(da/10))),
+            std::max(2, int(std::ceil(de/10))),
+            [&](double u, double v) { return point(az0+da*u, el0+de*v); }, accept);
+      }
+    }
+  }
+  // Split at configured limits as well as grid lines, including narrow sectors.
+  for (double el : elevations) {
+    if (el != 0.0) continue;  // equator plus two great circles as orientation guides
+    for (size_t i = 1; i < azimuths.size(); ++i) {
+      double lo = azimuths[i-1], span = azimuths[i] - lo;
+      sampledLine(marker, std::max(2, int(std::ceil(span / 5.0))),
+          [&](double t) { return point(lo + span*t, el); }, accept);
+    }
+  }
+  for (double az : azimuths) {
+    if (az == 180.0 || std::fmod(az, 90.0) != 0.0) continue;
+    for (size_t i = 1; i < elevations.size(); ++i) {
+      double lo = elevations[i-1], span = elevations[i] - lo;
+      sampledLine(marker, std::max(2, int(std::ceil(span / 5.0))),
+          [&](double t) { return point(az, lo + span*t); }, accept);
+    }
+  }
+}
+
+std::vector<double> gridAngles(int limit, std::initializer_list<double> boundaries) {
+  std::set<double> values;
+  for (int deg = -limit; deg <= limit; deg += 30) values.insert(deg);
+  for (double deg : boundaries) {
+    if (std::abs(deg) <= limit) values.insert(deg);
+  }
+  return {values.begin(), values.end()};
+}
+}  // namespace
+
+void MultiLayerSpinningLidar::publishFovMarkers(
+    const Eigen::Isometry3d& base_in_map,
+    const geometry_msgs::msg::TransformStamped& sensor_in_map, bool sparse_observation) {
+  std_msgs::msg::Header header;
+  header.frame_id = gbl_utils_->getGblFrame();
+  header.stamp = clock_->now();
+  const Eigen::Isometry3d sensor = tf2::transformToEigen(sensor_in_map);
+  const double window = perception_window_size_;
+  const double search_radius = 1.2 * window;
+  const auto elevations = gridAngles(90, {vertical_FOV_bottom_, vertical_FOV_top_,
+      (vertical_FOV_bottom_ + vertical_FOV_top_) / 2});
+  const auto azimuths = gridAngles(180, {scan_effective_negative_start_, scan_effective_negative_end_,
+      (scan_effective_negative_start_ + scan_effective_negative_end_) / 2,
+      scan_effective_positive_start_, scan_effective_positive_end_,
+      (scan_effective_positive_start_ + scan_effective_positive_end_) / 2});
+  auto in_fov = [&](const Eigen::Vector3d& xyz) {
+    const pcl::PointXYZ p(xyz.x(), xyz.y(), xyz.z());
+    const Eigen::Vector3d delta = Eigen::Vector3d(p.x, p.y, p.z) - sensor.translation();
+    // The existing predicate constructs an axis from direction x map-X. Do not
+    // feed its undefined zero-axis case synthetic probes on the wire grid.
+    if (delta.squaredNorm() == 0 || delta.tail<2>().squaredNorm() == 0) return false;
+    return isinLidarObservation(p, sensor_in_map);
+  };
+
+  if (pub_marking_fov_->get_subscription_count()) {
+    MarkerArray output;
+    // Show the radial marking limit when set, otherwise use the window as an angular guide.
+    auto angles_shell = wireMarker(header, "angular_fov_reference", 0.05, 0.85, 1, 0.55);
+    auto angle_fill = surfaceMarker(angles_shell, 0.04);
+    const double reference_radius = marking_max_range_ > 0 ? marking_max_range_ : window;
+    sphereGrid(angles_shell, &angle_fill, sensor, reference_radius, elevations, azimuths, in_fov);
+    output.markers.push_back(std::move(angles_shell));
+    output.markers.push_back(std::move(angle_fill));
+    auto crop = wireMarker(header, "marking_window_in_fov", 0, 1, 0, 1);
+    auto centroid_in_fov = [&](const Eigen::Vector3d& xyz) {
+      // A missing resolution makes selfMark quantization undefined.
+      if (!(resolution_ > 0 && height_resolution_ > 0)) return false;
+      // Match the coordinates actually tested by selfMark().
+      pcl::PointXYZI p;
+      p.x = xyz.x(); p.y = xyz.y(); p.z = xyz.z();
+      const pcl::PointXYZ voxel = markingFovPoint(p);
+      return in_fov(Eigen::Vector3d(voxel.x, voxel.y, voxel.z));
+    };
+    auto admissible_center = [&](const Eigen::Vector3d& xyz) {
+      return withinMarkingRange(xyz, sensor.translation()) && centroid_in_fov(xyz);
+    };
+    auto crop_fill = surfaceMarker(crop, 0.15);
+    const double height = marking_height_ - marking_minimum_height_;
+    for (int sign : {-1, 1}) {
+      const double bound = sign*window;
+      const double z = sign > 0 ? marking_height_ : marking_minimum_height_;
+      sampledSurface(crop_fill, crop, 16, 16, [&](double u, double v) -> Eigen::Vector3d {
+        return base_in_map * Eigen::Vector3d((2*u-1)*window, sign*(2*v-1)*window, z);
+      }, admissible_center);
+      sampledSurface(crop_fill, crop, 16, 4, [&](double u, double v) -> Eigen::Vector3d {
+        return base_in_map * Eigen::Vector3d(bound, sign*(2*u-1)*window, marking_minimum_height_+v*height);
+      }, admissible_center);
+      sampledSurface(crop_fill, crop, 16, 4, [&](double u, double v) -> Eigen::Vector3d {
+        return base_in_map * Eigen::Vector3d(-sign*(2*u-1)*window, bound, marking_minimum_height_+v*height);
+      }, admissible_center);
+    }
+    for (double z : {marking_minimum_height_, marking_height_}) {
+      for (double fixed : {-window, window}) {
+        for (int axis = 0; axis < 2; ++axis) {
+          sampledLine(crop, 64, [&](double t) -> Eigen::Vector3d {
+            const double along = (2*t - 1)*window;
+            return base_in_map * Eigen::Vector3d(axis ? fixed : along, axis ? along : fixed, z);
+          }, admissible_center);
+        }
+      }
+    }
+    for (double x : {-window, window}) {
+      for (double y : {-window, window}) {
+        sampledLine(crop, 16, [&](double t) -> Eigen::Vector3d {
+          return base_in_map * Eigen::Vector3d(x, y,
+              marking_minimum_height_ + t*(marking_height_-marking_minimum_height_));
+        }, admissible_center);
+      }
+    }
+    if (marking_max_range_ > 0) {
+      const Eigen::Isometry3d map_to_base = base_in_map.inverse();
+      sphereGrid(crop, &crop_fill, sensor, marking_max_range_, elevations, azimuths,
+          [&](const Eigen::Vector3d& xyz) {
+            const Eigen::Vector3d local = map_to_base * xyz;
+            return std::abs(local.x()) <= window && std::abs(local.y()) <= window &&
+                   local.z() >= marking_minimum_height_ && local.z() <= marking_height_ &&
+                   centroid_in_fov(xyz);
+          });
+    }
+    output.markers.push_back(std::move(crop));
+    output.markers.push_back(std::move(crop_fill));
+    pub_marking_fov_->publish(output);
+  }
+
+  if (pub_clearing_fov_->get_subscription_count()) {
+    MarkerArray output;
+    auto candidates = wireMarker(header, "old_center_search", 0.7, 0.7, 0.7, 0.35);
+    sphereGrid(candidates, nullptr, base_in_map, search_radius, elevations, azimuths,
+               [](const Eigen::Vector3d&) { return true; });
+    output.markers.push_back(std::move(candidates));
+    auto range = wireMarker(header, "clearing_in_fov", 1, 0.57, 0.08, 1);
+    auto range_fill = surfaceMarker(range, 0.15);
+    // The ordinary branch is the intersection of both balls and the FOV.
+    // With <=5 filtered points selfClear skips the sensor range/ray check.
+    if (!sparse_observation) {
+      sphereGrid(range, &range_fill, sensor, window, elevations, azimuths, [&](const Eigen::Vector3d& p) {
+        return (p - base_in_map.translation()).norm() <= search_radius && in_fov(p);
+      });
+    }
+    sphereGrid(range, &range_fill, base_in_map, search_radius, elevations, azimuths, [&](const Eigen::Vector3d& p) {
+      return (sparse_observation || (p - sensor.translation()).norm() <= window) && in_fov(p);
+    });
+    output.markers.push_back(std::move(range));
+    output.markers.push_back(std::move(range_fill));
+    pub_clearing_fov_->publish(output);
+  }
 }
 
 void MultiLayerSpinningLidar::pubUpdateLoop()
