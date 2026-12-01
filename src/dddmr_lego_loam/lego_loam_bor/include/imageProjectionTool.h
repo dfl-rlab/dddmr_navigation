@@ -3,6 +3,7 @@
 
 #include "utility.h"
 #include "channel.h"
+#include "imageProjectionUtils.h"
 #include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/filters/passthrough.h>
 #include <Eigen/QR>
@@ -178,7 +179,7 @@ class ImageProjectionTool : public rclcpp::Node
     int auto_label_morph_kernel_height_;
     std::string auto_label_morph_kernel_shape_;
 
-    float range_span_{50.0f};
+    float range_span_{image_projection_utils::kDefaultRangeSpan};
 
 };
 

@@ -395,41 +395,16 @@ void ImageProjectionTool::projectPointCloud() {
     //@ to visualize the depth image more intuitively, we make line 0 to the last row (bottom row in projected in line 0)
 
     if (rowIdn >= 0 && rowIdn < _vertical_scans && viscolumnIdn >= 0 && viscolumnIdn < _horizontal_scans) {
-      float norm = (range) / range_span_;
-      norm = std::max(0.0f, std::min(1.0f, norm));
-
-      // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-      uint8_t b = 0, g = 0, r = 0;
-      if (norm < 0.25f) {
-        float f = norm / 0.25f;
-        b = 255;
-        g = static_cast<uint8_t>(f * 255.0f);
-        r = 0;
-      } else if (norm < 0.5f) {
-        float f = (norm - 0.25f) / 0.25f;
-        b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        g = 255;
-        r = 0;
-      } else if (norm < 0.75f) {
-        float f = (norm - 0.5f) / 0.25f;
-        b = 0;
-        g = 255;
-        r = static_cast<uint8_t>(f * 255.0f);
-      } else {
-        float f = (norm - 0.75f) / 0.25f;
-        b = 0;
-        g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        r = 255;
-      }
+      const cv::Vec3b color = image_projection_utils::rangeToBGR(range, range_span_);
 
       int img_row = _vertical_scans - 1 - rowIdn;
-      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = color;
 
       if(thisPoint.intensity > 0){
         PointType pt_idx;
         pt_idx.x = thisPoint.x; pt_idx.y = thisPoint.y; pt_idx.z = thisPoint.z;
         pt_idx.intensity = static_cast<float>(img_row) + static_cast<float>(viscolumnIdn) / 10000.0f;
-        projected_intensity_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+        projected_intensity_image.at<cv::Vec3b>(img_row, viscolumnIdn) = color;
         projected_intensity_cloud->push_back(pt_idx);
       }
     }
@@ -608,34 +583,9 @@ void ImageProjectionTool::projectImageBySelection() {
             continue;
           }
 
-          float norm = (range - _minimum_detection_range) / range_span_;
-          norm = std::max(0.0f, std::min(1.0f, norm));
-
-          uint8_t b = 0, g = 0, r = 0;
-          if (norm < 0.25f) {
-            float f = norm / 0.25f;
-            b = 255;
-            g = static_cast<uint8_t>(f * 255.0f);
-            r = 0;
-          } else if (norm < 0.5f) {
-            float f = (norm - 0.25f) / 0.25f;
-            b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            g = 255;
-            r = 0;
-          } else if (norm < 0.75f) {
-            float f = (norm - 0.5f) / 0.25f;
-            b = 0;
-            g = 255;
-            r = static_cast<uint8_t>(f * 255.0f);
-          } else {
-            float f = (norm - 0.75f) / 0.25f;
-            b = 0;
-            g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            r = 255;
-          }
-
           int img_row = _vertical_scans - 1 - rowIdn;
-          projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+          projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+            image_projection_utils::rangeToBGR(range, range_span_, _minimum_detection_range);
         }
       }
     }
@@ -798,33 +748,8 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
           }
 
           float perturbed_range = pt.intensity + sample_noise();
-          float norm = std::clamp(perturbed_range / range_span_, 0.0f, 1.0f);
-
-          // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-          uint8_t b = 0, g = 0, r = 0;
-          if (norm < 0.25f) {
-            float f = norm / 0.25f;
-            b = 255;
-            g = static_cast<uint8_t>(f * 255.0f);
-            r = 0;
-          } else if (norm < 0.5f) {
-            float f = (norm - 0.25f) / 0.25f;
-            b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            g = 255;
-            r = 0;
-          } else if (norm < 0.75f) {
-            float f = (norm - 0.5f) / 0.25f;
-            b = 0;
-            g = 255;
-            r = static_cast<uint8_t>(f * 255.0f);
-          } else {
-            float f = (norm - 0.75f) / 0.25f;
-            b = 0;
-            g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            r = 255;
-          }
-
-          perturbed_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+          perturbed_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+            image_projection_utils::rangeToBGR(perturbed_range, range_span_);
         }
       }
       perturbed_image_queue.push_back(perturbed_image);

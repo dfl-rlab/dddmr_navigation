@@ -536,36 +536,9 @@ void ImageProjection::projectPointCloud() {
     //@ to visualize the depth image more intuitively, we make line 0 to the last row (bottom row in projected in line 0)
 
     if (rowIdn >= 0 && rowIdn < _vertical_scans && viscolumnIdn >= 0 && viscolumnIdn < _horizontal_scans) {
-      float range_span = 50.0f;
-      float norm = (range) / range_span;
-      norm = std::max(0.0f, std::min(1.0f, norm));
-
-      // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-      uint8_t b = 0, g = 0, r = 0;
-      if (norm < 0.25f) {
-        float f = norm / 0.25f;
-        b = 255;
-        g = static_cast<uint8_t>(f * 255.0f);
-        r = 0;
-      } else if (norm < 0.5f) {
-        float f = (norm - 0.25f) / 0.25f;
-        b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        g = 255;
-        r = 0;
-      } else if (norm < 0.75f) {
-        float f = (norm - 0.5f) / 0.25f;
-        b = 0;
-        g = 255;
-        r = static_cast<uint8_t>(f * 255.0f);
-      } else {
-        float f = (norm - 0.75f) / 0.25f;
-        b = 0;
-        g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        r = 255;
-      }
-
       int img_row = _vertical_scans - 1 - rowIdn;
-      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+        image_projection_utils::rangeToBGR(range);
     }
 
     thisPoint.intensity = (float)rowIdn + (float)viscolumnIdn / 10000.0;

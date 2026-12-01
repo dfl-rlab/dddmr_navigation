@@ -3,6 +3,7 @@
 
 #include "utility.h"
 #include "channel.h"
+#include "imageProjectionUtils.h"
 #include <Eigen/QR>
 
 // for tilted lidar
