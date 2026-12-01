@@ -1,0 +1,19 @@
+<launch>
+
+  <!--name argument is not required, because it will overwrite all node name in the exec-->
+  <node pkg="lego_loam_bor" exec="lego_loam_multi_lidar_bag_node" output="screen" respawn="false">
+    <param from="$(find-pkg-share lego_loam_bor)/config/loam_bag_multi_lidar_config.yaml" />
+  </node>
+
+  <node pkg="rviz2" exec="rviz2" output="screen" respawn="false" args="-d $(find-pkg-share lego_loam_bor)/rviz/lego_loam_airy.rviz">
+  </node>
+
+  <!--- TF (matching gazebo_lite3_optimize/docker/rl_lite3_dual_lidar_gpu.bash) -->
+  <node pkg="tf2_ros" exec="static_transform_publisher" name="torso2footprint"
+        args="--x 0.0 --y 0.0 --z -0.322 --roll 0.0 --pitch 0.0 --yaw 0.0 --frame-id TORSO --child-frame-id base_footprint" />
+  <node pkg="tf2_ros" exec="static_transform_publisher" name="torso2dome_lidar_front"
+        args="--x 0.35 --y 0.0 --z 0.10 --roll 0.0 --pitch 1.5707963267948966 --yaw 0.0 --frame-id TORSO --child-frame-id dome_lidar_front" />
+  <node pkg="tf2_ros" exec="static_transform_publisher" name="torso2dome_lidar_rear"
+        args="--x -0.35 --y 0.0 --z 0.10 --roll 0.0 --pitch -1.5707963267948966 --yaw 0.0 --frame-id TORSO --child-frame-id dome_lidar_rear" />
+
+</launch>
