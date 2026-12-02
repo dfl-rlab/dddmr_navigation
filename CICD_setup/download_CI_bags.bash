@@ -205,3 +205,15 @@ if [ "$d_bag17" != "${d_bag17#[Yy]}" ] ;then
   rm -f confirm.txt cookies.txt
   unzip mapping_jt128_y0_t90_r0_packet.zip
 fi
+
+echo -n "Do you want to download mapping_jt128x2_y0_t90_r0 (Y/N):"
+read d_bag18
+if [ "$d_bag18" != "${d_bag18#[Yy]}" ] ;then 
+  echo "Download bag"
+  cd ~/dddmr_bags/cicdtest && curl -L -c cookies.txt 'https://drive.usercontent.google.com/uc?export=download&id='1jMO283-qEwYsJkpviZJAhHTodu8rxJI_ \
+      | sed -rn 's/.*confirm=([0-9A-Za-z_]+).*/\1/p' > confirm.txt
+  curl -L -b cookies.txt -o mapping_jt128x2_y0_t90_r0.zip \
+      'https://drive.usercontent.google.com/download?id='1jMO283-qEwYsJkpviZJAhHTodu8rxJI_'&confirm='$(<confirm.txt)
+  rm -f confirm.txt cookies.txt
+  unzip mapping_jt128x2_y0_t90_r0.zip
+fi

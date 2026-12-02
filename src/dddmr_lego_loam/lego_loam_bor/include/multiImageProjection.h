@@ -108,7 +108,7 @@ class MultiImageProjection : public rclcpp::Node
     int _segment_valid_point_num;
     int _segment_valid_line_num;
     std::string odom_type_;
-    std::string base_ground_frame_, sensor_frame_, odom_child_frame_;
+    std::string base_ground_frame_, sensor_frame_, odom_child_frame_, projection_reference_frame_;
 
     Channel<ProjectionOut>& _output_channel;
 

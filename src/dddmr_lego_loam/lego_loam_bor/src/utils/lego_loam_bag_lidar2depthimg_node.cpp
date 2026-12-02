@@ -1,7 +1,9 @@
 #include "imageProjectionTool.h"
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include "rclcpp/rclcpp.hpp"
 
@@ -24,18 +26,16 @@ class BagReader : public rclcpp::Node
 {
   public:
     BagReader(std::shared_ptr<ImageProjectionTool> ip);
-    void tfInitial();
-    bool allEssentialTFReady(std::string sensor_frame);
     std::string getBagFilePath(){return bag_file_dir_;}
-    std::string getPointCloudTopic(){return point_cloud_topic_;}
     std::string getOdometryTopic(){return odometry_topic_;}
+    void initPointCloudPublishers(const std::map<std::string, std::string>& lidar_topic_map);
     void writeLog(std::string input_str){RCLCPP_INFO(this->get_logger(), "%s", input_str.c_str());}
     rclcpp::Time first_odom_stamp_, current_odom_stamp_;
     bool pause_mapping_;
     std::string operation_command_;
     bool next_frame_{false};
     bool export_current_selection_{false};
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr raw_point_cloud_pub_;
+    std::map<std::string, rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr> raw_point_cloud_pub_map_;
     std::string bag_format_;
     pcl::PointCloud<PointType>::Ptr selected_cloud_;
     std::shared_ptr<ImageProjectionTool> ip_;
@@ -43,12 +43,7 @@ class BagReader : public rclcpp::Node
 
   private:
 
-    rclcpp::CallbackGroup::SharedPtr tf_listener_group_;
-    std::shared_ptr<tf2_ros::TransformListener> tfl_;
-    std::shared_ptr<tf2_ros::Buffer> tf2Buffer_;
-
     std::string bag_file_dir_;
-    std::string point_cloud_topic_;
     std::string odometry_topic_;
     
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_pause_;
@@ -81,14 +76,9 @@ BagReader::BagReader(std::shared_ptr<ImageProjectionTool> ip):Node("bag_reader")
   this->get_parameter("bag_format", bag_format_);
   RCLCPP_INFO(this->get_logger(), "bag_format: %s", bag_format_.c_str());
 
-  declare_parameter("point_cloud_topic", rclcpp::ParameterValue(""));
-  this->get_parameter("point_cloud_topic", point_cloud_topic_);
-  RCLCPP_INFO(this->get_logger(), "point_cloud_topic: %s", point_cloud_topic_.c_str());
-
   declare_parameter("odometry_topic", rclcpp::ParameterValue(""));
   this->get_parameter("odometry_topic", odometry_topic_);
   RCLCPP_INFO(this->get_logger(), "odometry_topic: %s", odometry_topic_.c_str());
-  raw_point_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("raw_point_cloud", 1);  
   sub_pause_ = this->create_subscription<std_msgs::msg::Bool>(
         "lego_loam_bag_pause", 1,
         std::bind(&BagReader::bagPauseCb, this, std::placeholders::_1));
@@ -142,40 +132,12 @@ void BagReader::yminCb(const std_msgs::msg::Float32::SharedPtr msg){ ymin_ = msg
 void BagReader::zmaxCb(const std_msgs::msg::Float32::SharedPtr msg){ zmax_ = msg->data; ip_->zmax_ = zmax_; ip_->publishProjectedPointClouds(); }
 void BagReader::zminCb(const std_msgs::msg::Float32::SharedPtr msg){ zmin_ = msg->data; ip_->zmin_ = zmin_; ip_->publishProjectedPointClouds(); }
 
-void BagReader::tfInitial(){
-  //@Initialize transform listener and broadcaster
-  tf_listener_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  tf2Buffer_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
-  auto timer_interface = std::make_shared<tf2_ros::CreateTimerROS>(
-    this->get_node_base_interface(),
-    this->get_node_timers_interface(),
-    tf_listener_group_);
-  tf2Buffer_->setCreateTimerInterface(timer_interface);
-  tfl_ = std::make_shared<tf2_ros::TransformListener>(*tf2Buffer_);
-}
-
-bool BagReader::allEssentialTFReady(std::string sensor_frame){
-  if(!ip_->got_baselink2sensor_tf_){
-    ip_->sensor_frame_ = sensor_frame;
-    try
-    {
-      ip_->trans_b2s_ = tf2Buffer_->lookupTransform(
-          ip_->base_ground_frame_, ip_->sensor_frame_, tf2::TimePointZero);
-      
-      ip_->tf2_trans_b2s_.setRotation(tf2::Quaternion(ip_->trans_b2s_.transform.rotation.x, ip_->trans_b2s_.transform.rotation.y, ip_->trans_b2s_.transform.rotation.z, ip_->trans_b2s_.transform.rotation.w));
-      ip_->tf2_trans_b2s_.setOrigin(tf2::Vector3(ip_->trans_b2s_.transform.translation.x, ip_->trans_b2s_.transform.translation.y, ip_->trans_b2s_.transform.translation.z));
-      ip_->got_baselink2sensor_tf_ = true;
-
-      return true;
-    }
-    catch (tf2::TransformException& e)
-    {
-      RCLCPP_ERROR(this->get_logger(), "Could not get footprint frame to sensor frame, did you launch a static broadcaster node for the tf between footprint to sensor? %s", e.what());
-      return false;
-    }
-  }
-  else{
-    return true;
+void BagReader::initPointCloudPublishers(const std::map<std::string, std::string>& lidar_topic_map){
+  for (const auto& [lidar_name, topic_name] : lidar_topic_map) {
+    raw_point_cloud_pub_map_[lidar_name] =
+        this->create_publisher<sensor_msgs::msg::PointCloud2>(topic_name, 1);
+    RCLCPP_INFO(this->get_logger(), "BagReader publishing lidar [%s] on topic: %s",
+                lidar_name.c_str(), topic_name.c_str());
   }
 }
 
@@ -185,12 +147,24 @@ int main(int argc, char** argv) {
 
   Channel<ProjectionOut> projection_out_channel(true);
   auto IP = std::make_shared<ImageProjectionTool>("lego_loam_ip", projection_out_channel);
+  IP->cloud_handler_timer_->cancel();
   Channel<AssociationOut> association_out_channel(false);
   //auto FA = std::make_shared<FeatureAssociation>("lego_loam_fa", projection_out_channel, association_out_channel);
   //auto MO = std::make_shared<MapOptimization>("lego_loam_mo", association_out_channel);
   auto BR = std::make_shared<BagReader>(IP);
   //auto IPGE = std::make_shared<InteractivePoseGraphEditor>("interactive_pose_graph_editor", MO);
-  BR->tfInitial();
+  IP->tfInitial();
+
+  const auto& lidar_topic_map = IP->getLidarTopicMap();
+  BR->initPointCloudPublishers(lidar_topic_map);
+
+  std::map<std::string, std::string> topic_to_lidar_map;
+  for (const auto& [lidar_name, topic_name] : lidar_topic_map) {
+    topic_to_lidar_map[topic_name] = lidar_name;
+    if (!topic_name.empty() && topic_name.front() != '/') {
+      topic_to_lidar_map["/" + topic_name] = lidar_name;
+    }
+  }
   
   rosbag2_storage::StorageOptions storage_options{};
   storage_options.uri = BR->getBagFilePath();
@@ -212,6 +186,7 @@ int main(int argc, char** argv) {
   gettimeofday(&start, NULL);
   int cycle_cnt = 0;
   last_global_map_pub_time = start.tv_sec + double(start.tv_usec) / 1e6;
+  std::set<std::string> received_lidars_in_cycle;
   
   //@ create depth image folder
   std::string mapping_dir_string;
@@ -276,34 +251,43 @@ int main(int argc, char** argv) {
       }
     }
 
-    if (topic == BR->getPointCloudTopic())
+    auto lidar_it = topic_to_lidar_map.find(topic);
+    if (lidar_it != topic_to_lidar_map.end())
     {
-      cycle_cnt++;
+      const std::string& lidar_name = lidar_it->second;
       sensor_msgs::msg::PointCloud2 msg;
       auto zero_time_stamp = msg.header.stamp;
       auto serializer = rclcpp::Serialization<sensor_msgs::msg::PointCloud2>();
       serializer.deserialize_message(&extracted_serialized_msg, &msg);
-      msg.header.frame_id = "lidar";
       sensor_msgs::msg::PointCloud2::SharedPtr laserCloudMsg;
       laserCloudMsg = std::make_shared<sensor_msgs::msg::PointCloud2>();
       *laserCloudMsg = msg;
       msg.header.stamp = zero_time_stamp;
-      BR->raw_point_cloud_pub_->publish(msg);
+      auto pub_it = BR->raw_point_cloud_pub_map_.find(lidar_name);
+      if (pub_it != BR->raw_point_cloud_pub_map_.end()) {
+        pub_it->second->publish(msg);
+      }
+
+      IP->cloudCallback(laserCloudMsg, lidar_name);
+      received_lidars_in_cycle.insert(lidar_name);
+
+      if (received_lidars_in_cycle.size() < lidar_topic_map.size()) {
+        continue;
+      }
+      received_lidars_in_cycle.clear();
+
+      cycle_cnt++;
       IP->xmax_ = BR->xmax_;
       IP->xmin_ = BR->xmin_;
       IP->ymax_ = BR->ymax_;
       IP->ymin_ = BR->ymin_;
       IP->zmax_ = BR->zmax_;
       IP->zmin_ = BR->zmin_;
-      if(BR->allEssentialTFReady(laserCloudMsg->header.frame_id)){
-        IP->cloudHandler(laserCloudMsg);
+      while (!IP->allEssentialTFReady() && rclcpp::ok()) {
+        rclcpp::spin_some(IP);
+        rclcpp::spin_some(BR);
       }
-      else{
-        while(!BR->allEssentialTFReady(laserCloudMsg->header.frame_id) && rclcpp::ok() ){
-          BR->allEssentialTFReady(laserCloudMsg->header.frame_id);
-          rclcpp::spin_some(BR);
-        }
-      }
+      IP->cloudHandler();
     }
     //@ calculate bag time and wall ime
     double bag_time_diff = (BR->current_odom_stamp_ - BR->first_odom_stamp_).seconds();

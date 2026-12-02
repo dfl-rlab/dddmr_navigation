@@ -3,13 +3,15 @@ bag_reader:
     use_sim_time: true
     bag_file_dir: "/root/dddmr_bags/cicdtest/mapping_c16_t0"
     bag_format: "mcap"
-    point_cloud_topic: "/lslidar_point_cloud"
     odometry_topic: "/odom"
     skip_frame: 2
 
 lego_loam_ip:
   ros__parameters:
     use_sim_time: true
+    lidars: ["lslidar"]
+    lslidar:
+      topic: "/lslidar_point_cloud"
     # leishen16
     laser:
         odom_type: "laser_odometry"         #wheel_odometry/laser_odometry 

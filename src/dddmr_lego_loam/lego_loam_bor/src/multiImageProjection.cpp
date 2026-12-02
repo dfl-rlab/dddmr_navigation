@@ -126,6 +126,13 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
   this->get_parameter("laser.odom_child_frame", odom_child_frame_);
   RCLCPP_INFO(this->get_logger(), "laser.odom_child_frame: %s", odom_child_frame_.c_str());
 
+  declare_parameter("laser.projection_reference_frame", rclcpp::ParameterValue(""));
+  this->get_parameter("laser.projection_reference_frame", projection_reference_frame_);
+  if (projection_reference_frame_.empty()) {
+    projection_reference_frame_ = odom_child_frame_;
+  }
+  RCLCPP_INFO(this->get_logger(), "laser.projection_reference_frame: %s", projection_reference_frame_.c_str());
+
   declare_parameter("imageProjection.maximum_detection_range", rclcpp::ParameterValue(0.0));
   this->get_parameter("imageProjection.maximum_detection_range", _maximum_detection_range);
   RCLCPP_INFO(this->get_logger(), "imageProjection.maximum_detection_range: %.2f", _maximum_detection_range);
@@ -407,60 +414,102 @@ bool MultiImageProjection::allEssentialTFReady(){
 
   try
   {
+    if (sensor_frame_map_snapshot.size() == 1) {
+      projection_reference_frame_ = sensor_frame_map_snapshot.begin()->second;
+      RCLCPP_INFO(
+          this->get_logger(),
+          "Single lidar detected; automatically setting projection_reference_frame to sensor frame: %s",
+          projection_reference_frame_.c_str());
+    }
+
     std::map<std::string, geometry_msgs::msg::TransformStamped> pending_trans_b2s_map;
     std::map<std::string, Eigen::Affine3d> pending_tf_b2s_eigen_map;
 
     for (const auto& [lidar_name, lidar_sensor_frame] : sensor_frame_map_snapshot) {
-      if (lidar_sensor_frame == odom_child_frame_) {
+      if (lidar_sensor_frame == projection_reference_frame_) {
         geometry_msgs::msg::TransformStamped identity_tf;
-        identity_tf.header.frame_id = odom_child_frame_;
+        identity_tf.header.frame_id = projection_reference_frame_;
         identity_tf.child_frame_id = lidar_sensor_frame;
         identity_tf.transform.rotation.w = 1.0;
         pending_trans_b2s_map[lidar_name] = identity_tf;
         pending_tf_b2s_eigen_map[lidar_name] = Eigen::Affine3d::Identity();
       } else {
-        geometry_msgs::msg::TransformStamped tf_b2s = tf2Buffer_->lookupTransform(
-            odom_child_frame_, lidar_sensor_frame, tf2::TimePointZero);
-        pending_trans_b2s_map[lidar_name] = tf_b2s;
-        pending_tf_b2s_eigen_map[lidar_name] = tf2::transformToEigen(tf_b2s);
+        geometry_msgs::msg::TransformStamped tf_ref2s = tf2Buffer_->lookupTransform(
+            projection_reference_frame_, lidar_sensor_frame, tf2::TimePointZero);
+        pending_trans_b2s_map[lidar_name] = tf_ref2s;
+        pending_tf_b2s_eigen_map[lidar_name] = tf2::transformToEigen(tf_ref2s);
       }
       RCLCPP_INFO(
           this->get_logger(),
           "Resolved TF for lidar [%s]: %s -> %s",
-          lidar_name.c_str(), odom_child_frame_.c_str(), lidar_sensor_frame.c_str());
+          lidar_name.c_str(), projection_reference_frame_.c_str(), lidar_sensor_frame.c_str());
     }
 
     if (to_fa_) {
       trans_b2g_ = tf2Buffer_->lookupTransform(
           odom_child_frame_, base_ground_frame_, tf2::TimePointZero);
 
-      // Merged point cloud is in odom_child_frame_, so base_link-to-merged-sensor is identity
-      sensor_frame_ = odom_child_frame_;
-      trans_b2s_.header.frame_id = odom_child_frame_;
-      trans_b2s_.child_frame_id = odom_child_frame_;
-      trans_b2s_.transform.translation.x = 0.0;
-      trans_b2s_.transform.translation.y = 0.0;
-      trans_b2s_.transform.translation.z = 0.0;
-      trans_b2s_.transform.rotation.x = 0.0;
-      trans_b2s_.transform.rotation.y = 0.0;
-      trans_b2s_.transform.rotation.z = 0.0;
-      trans_b2s_.transform.rotation.w = 1.0;
+      sensor_frame_ = projection_reference_frame_;
+      if (sensor_frame_ == odom_child_frame_) {
+        trans_b2s_.header.frame_id = odom_child_frame_;
+        trans_b2s_.child_frame_id = sensor_frame_;
+        trans_b2s_.transform.translation.x = 0.0;
+        trans_b2s_.transform.translation.y = 0.0;
+        trans_b2s_.transform.translation.z = 0.0;
+        trans_b2s_.transform.rotation.x = 0.0;
+        trans_b2s_.transform.rotation.y = 0.0;
+        trans_b2s_.transform.rotation.z = 0.0;
+        trans_b2s_.transform.rotation.w = 1.0;
+      } else {
+        trans_b2s_ = tf2Buffer_->lookupTransform(
+            odom_child_frame_, sensor_frame_, tf2::TimePointZero);
+      }
 
-      tf2_trans_b2s_.setRotation(tf2::Quaternion(0, 0, 0, 1));
-      tf2_trans_b2s_.setOrigin(tf2::Vector3(0, 0, 0));
+      tf2_trans_b2s_.setRotation(tf2::Quaternion(
+          trans_b2s_.transform.rotation.x,
+          trans_b2s_.transform.rotation.y,
+          trans_b2s_.transform.rotation.z,
+          trans_b2s_.transform.rotation.w));
+      tf2_trans_b2s_.setOrigin(tf2::Vector3(
+          trans_b2s_.transform.translation.x,
+          trans_b2s_.transform.translation.y,
+          trans_b2s_.transform.translation.z));
 
-      sensor_install_pitch_ = 0.0;
-      yaw_correction_ = 0.0;
-      pitch_correction_ = 0.0;
-      ideal_sensor_orientation2sensor_.setRotation(tf2::Quaternion(0, 0, 0, 1));
-      ideal_sensor_orientation2sensor_.setOrigin(tf2::Vector3(0, 0, 0));
-
+      //@ Get sensor pitch and transform them to correct orientation
       //@ Generate map2camera_init. This will be used to export final point cloud/pose graph based on map frame
       //@ "0 0 0 pi/2 0 pi/2 map -> camera_init" and "0 0 0 -pi/2 -pi/2 0 camera -> base_link"
       trans_m2ci_.header.frame_id = "map";
       trans_m2ci_.child_frame_id = "camera_init";
       tf2::Quaternion qm2ci;
-      qm2ci.setRPY(1.570795, 0.0, 1.570795);
+      tf2::Matrix3x3 m(tf2_trans_b2s_.getRotation());
+      double sensor_install_roll, sensor_install_yaw;
+      //@ When pitch is greater than 1.5707, getRPY will return roll factor due to shortest angle
+      m.getRPY(sensor_install_roll, sensor_install_pitch_, sensor_install_yaw);
+
+      //@ when there is a yaw + roll, we need to correct it by yaw + pitch
+      if (fabs(sensor_install_yaw) > 0.0 && fabs(sensor_install_roll) > 0.0) {
+        yaw_correction_ = sensor_install_yaw;
+        pitch_correction_ = sensor_install_roll;
+        sensor_install_pitch_ = pitch_correction_;
+        sensor_install_roll = 0.0;
+        sensor_install_yaw = 0.0;
+        //@ so now the base_link to sensor only contains pitch
+        tf2::Stamped<tf2::Transform> b2is, b2s;
+        b2s = tf2_trans_b2s_;
+        tf2::Quaternion q;
+        q.setRPY(sensor_install_roll, sensor_install_pitch_, sensor_install_yaw);
+        tf2_trans_b2s_.setRotation(q);
+        b2is.setRotation(q);
+        b2is.setOrigin(tf2::Vector3(0, 0, 0));
+        ideal_sensor_orientation2sensor_.mult(b2is.inverse(), b2s);
+      } else {
+        yaw_correction_ = 0.0;
+        pitch_correction_ = 0.0;
+        ideal_sensor_orientation2sensor_.setRotation(tf2::Quaternion(0, 0, 0, 1));
+        ideal_sensor_orientation2sensor_.setOrigin(tf2::Vector3(0, 0, 0));
+      }
+
+      qm2ci.setRPY(1.570795 + sensor_install_pitch_, sensor_install_roll, 1.570795);
 
       trans_m2ci_.transform.translation.x = 0.0;
       trans_m2ci_.transform.translation.y = 0.0;
@@ -496,8 +545,8 @@ bool MultiImageProjection::allEssentialTFReady(){
   {
     RCLCPP_ERROR_THROTTLE(
         this->get_logger(), *clock_, 2000,
-        "Could not get TF from %s to sensor/ground frame (%s). Did you launch static transform publishers?",
-        odom_child_frame_.c_str(), e.what());
+        "Could not get TF for projection reference frame %s / %s (%s). Did you launch static transform publishers?",
+        projection_reference_frame_.c_str(), odom_child_frame_.c_str(), e.what());
     return false;
   }
 }
@@ -547,13 +596,13 @@ bool MultiImageProjection::mergeInputClouds(
       continue;
     }
 
-    if (cloud_msg->header.frame_id != odom_child_frame_) {
+    if (cloud_msg->header.frame_id != projection_reference_frame_) {
       auto tf_it = tf_b2s_eigen_map_.find(lidar_name);
       if (tf_it == tf_b2s_eigen_map_.end()) {
         RCLCPP_ERROR_THROTTLE(
             this->get_logger(), *clock_, 2000,
             "Missing cached TF for lidar [%s] (%s -> %s).",
-            lidar_name.c_str(), odom_child_frame_.c_str(), cloud_msg->header.frame_id.c_str());
+            lidar_name.c_str(), projection_reference_frame_.c_str(), cloud_msg->header.frame_id.c_str());
         continue;
       }
       pcl::transformPointCloud(*single_cloud, *single_cloud, tf_it->second);
@@ -573,7 +622,7 @@ bool MultiImageProjection::mergeInputClouds(
     return false;
   }
 
-  merged_header.frame_id = odom_child_frame_;
+  merged_header.frame_id = projection_reference_frame_;
   merged_cloud->is_dense = true;
   return true;
 }

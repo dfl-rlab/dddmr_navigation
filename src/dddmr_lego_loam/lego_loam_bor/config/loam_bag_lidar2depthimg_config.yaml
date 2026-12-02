@@ -3,16 +3,20 @@ bag_reader:
     use_sim_time: true
     bag_file_dir: "/root/dddmr_bags/jt128_stair_gz_1"
     bag_format: "mcap"
-    point_cloud_topic: "/dome_lidar/points"
     odometry_topic: "/odom"
     skip_frame: 1
 
 lego_loam_ip:
   ros__parameters:
     use_sim_time: true
+    lidars: ["dome_lidar"]
+    dome_lidar:
+      topic: "/dome_lidar/points"
     # leishen16
     laser:
         odom_type: "laser_odometry"         #wheel_odometry/laser_odometry 
+        odom_child_frame: "base_link"
+        projection_reference_frame: "base_link" #single lidar auto assigned to sensor frame, only multi lidar need to set this
         base_ground_frame: "base_link"
         num_vertical_scans: 100
         num_horizontal_scans: 400

@@ -58,6 +58,7 @@ class ImageProjection : public rclcpp::Node
 
     rclcpp::Clock::SharedPtr clock_;
     rclcpp::CallbackGroup::SharedPtr tf_listener_group_;
+    rclcpp::CallbackGroup::SharedPtr sub_laser_cloud_cb_group_;
 
     std::shared_ptr<tf2_ros::TransformListener> tfl_;
     std::shared_ptr<tf2_ros::Buffer> tf2Buffer_;  ///< @brief Used for transforming point clouds

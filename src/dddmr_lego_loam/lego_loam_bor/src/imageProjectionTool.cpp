@@ -33,7 +33,7 @@
 using std::placeholders::_1;
 
 ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut>& output_channel)
-    : Node(name), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false)
+    : Node(name), pc_valid_(false), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false), has_new_cloud_(false)
 {
 
   //supress the no intensity found log
@@ -47,10 +47,7 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   tf_static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
   _pub_projected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_image", 1);
   _pub_projected_selected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_selected_image", 1);
-
-  _sub_laser_cloud = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-        "lslidar_point_cloud", rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort(), 
-        std::bind(&ImageProjectionTool::cloudHandler, this, std::placeholders::_1));
+  pub_merged_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("merged_cloud", 1);
   
   pub_annotated_img_ = this->create_publisher<sensor_msgs::msg::Image>("annotated_image", 1);
   
@@ -102,6 +99,17 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   declare_parameter("laser.base_ground_frame", rclcpp::ParameterValue("base_link"));
   this->get_parameter("laser.base_ground_frame", base_ground_frame_);
   RCLCPP_INFO(this->get_logger(), "laser.base_ground_frame: %s", base_ground_frame_.c_str());
+
+  declare_parameter("laser.odom_child_frame", rclcpp::ParameterValue(base_ground_frame_));
+  this->get_parameter("laser.odom_child_frame", odom_child_frame_);
+  RCLCPP_INFO(this->get_logger(), "laser.odom_child_frame: %s", odom_child_frame_.c_str());
+
+  declare_parameter("laser.projection_reference_frame", rclcpp::ParameterValue(""));
+  this->get_parameter("laser.projection_reference_frame", projection_reference_frame_);
+  if (projection_reference_frame_.empty()) {
+    projection_reference_frame_ = odom_child_frame_;
+  }
+  RCLCPP_INFO(this->get_logger(), "laser.projection_reference_frame: %s", projection_reference_frame_.c_str());
   
   declare_parameter("imageProjection.maximum_detection_range", rclcpp::ParameterValue(0.0));
   this->get_parameter("imageProjection.maximum_detection_range", _maximum_detection_range);
@@ -250,6 +258,53 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   zmax_ = 50.0f;
   zmin_ = -50.0f;
   tf2_trans_b2s_.setIdentity();
+
+  // Subscribe to configured lidars keyed by lidar name
+  std::vector<std::string> default_lidars = {"lslidar"};
+  this->declare_parameter("lidars", default_lidars);
+  this->get_parameter("lidars", lidar_names_);
+
+  if (lidar_names_.empty()) {
+    RCLCPP_WARN(this->get_logger(), "Parameter 'lidars' is empty; no point cloud subscribers created.");
+  }
+
+  for (const auto& lidar_name : lidar_names_) {
+    if (lidar_name.empty() || sub_laser_cloud_map_.count(lidar_name) > 0) {
+      continue;
+    }
+
+    std::string topic_param = lidar_name + ".topic";
+    std::string default_topic = (lidar_name == "lslidar") ? "lslidar_point_cloud" : lidar_name;
+    this->declare_parameter(topic_param, rclcpp::ParameterValue(default_topic));
+    std::string topic_name;
+    this->get_parameter(topic_param, topic_name);
+    RCLCPP_INFO(this->get_logger(), "Lidar [%s] subscribing to topic: %s", lidar_name.c_str(), topic_name.c_str());
+
+    lidar_topic_map_[lidar_name] = topic_name;
+    laser_cloud_msg_map_[lidar_name] = nullptr;
+
+    std::function<void(const sensor_msgs::msg::PointCloud2::SharedPtr)> cb =
+        std::bind(&ImageProjectionTool::cloudCallback, this, std::placeholders::_1, lidar_name);
+    sub_laser_cloud_map_[lidar_name] = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        topic_name,
+        rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort(),
+        cb);
+  }
+
+  declare_parameter("imageProjection.cloud_handler_frequency", rclcpp::ParameterValue(10.0));
+  this->get_parameter("imageProjection.cloud_handler_frequency", cloud_handler_frequency_);
+  if (cloud_handler_frequency_ <= 0.0) {
+    cloud_handler_frequency_ = 10.0;
+  }
+  RCLCPP_INFO(this->get_logger(), "imageProjection.cloud_handler_frequency: %.2f", cloud_handler_frequency_);
+
+  cloud_handler_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  auto cloud_handler_period = std::chrono::milliseconds(
+      std::max(1, static_cast<int>(1000.0 / cloud_handler_frequency_)));
+  cloud_handler_timer_ = this->create_wall_timer(
+      cloud_handler_period,
+      std::bind(&ImageProjectionTool::cloudHandler, this),
+      cloud_handler_cb_group_);
 }
 
 
@@ -287,16 +342,223 @@ void ImageProjectionTool::resetParameters() {
   _seg_msg.segmented_cloud_range.assign(cloud_size_, 0);
 }
 
-void ImageProjectionTool::cloudHandler(
-    const sensor_msgs::msg::PointCloud2::SharedPtr laserCloudMsg){
+void ImageProjectionTool::tfInitial(){
+
+  //@Initialize transform listener and broadcaster
+  tf_listener_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  tf2Buffer_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
+  auto timer_interface = std::make_shared<tf2_ros::CreateTimerROS>(
+    this->get_node_base_interface(),
+    this->get_node_timers_interface(),
+    tf_listener_group_);
+  tf2Buffer_->setCreateTimerInterface(timer_interface);
+  tfl_ = std::make_shared<tf2_ros::TransformListener>(*tf2Buffer_);
+}
+
+bool ImageProjectionTool::allEssentialTFReady(){
+
+  if (got_baselink2sensor_tf_) {
+    return true;
+  }
+
+  if (sub_laser_cloud_map_.empty()) {
+    RCLCPP_ERROR_THROTTLE(this->get_logger(), *clock_, 2000, "No lidars configured in sub_laser_cloud_map_.");
+    return false;
+  }
+
+  std::map<std::string, std::string> sensor_frame_map_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+    sensor_frame_map_snapshot = lidar_sensor_frame_map_;
+  }
+
+  // Sanity check: wait until every configured lidar has reported its sensor frame
+  if (sensor_frame_map_snapshot.size() != sub_laser_cloud_map_.size()) {
+    RCLCPP_INFO_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "Waiting for all lidar sensor frames (%zu / %zu received).",
+        sensor_frame_map_snapshot.size(), sub_laser_cloud_map_.size());
+    return false;
+  }
+
+  if (!tf2Buffer_) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *clock_, 2000, "TF2 buffer not initialized yet.");
+    return false;
+  }
+
+  try
+  {
+    if (sensor_frame_map_snapshot.size() == 1) {
+      projection_reference_frame_ = sensor_frame_map_snapshot.begin()->second;
+      RCLCPP_INFO(
+          this->get_logger(),
+          "Single lidar detected; automatically setting projection_reference_frame to sensor frame: %s",
+          projection_reference_frame_.c_str());
+    }
+
+    std::map<std::string, geometry_msgs::msg::TransformStamped> pending_trans_b2s_map;
+    std::map<std::string, Eigen::Affine3d> pending_tf_b2s_eigen_map;
+
+    for (const auto& [lidar_name, lidar_sensor_frame] : sensor_frame_map_snapshot) {
+      if (lidar_sensor_frame == projection_reference_frame_) {
+        geometry_msgs::msg::TransformStamped identity_tf;
+        identity_tf.header.frame_id = projection_reference_frame_;
+        identity_tf.child_frame_id = lidar_sensor_frame;
+        identity_tf.transform.rotation.w = 1.0;
+        pending_trans_b2s_map[lidar_name] = identity_tf;
+        pending_tf_b2s_eigen_map[lidar_name] = Eigen::Affine3d::Identity();
+      } else {
+        geometry_msgs::msg::TransformStamped tf_ref2s = tf2Buffer_->lookupTransform(
+            projection_reference_frame_, lidar_sensor_frame, tf2::TimePointZero);
+        pending_trans_b2s_map[lidar_name] = tf_ref2s;
+        pending_tf_b2s_eigen_map[lidar_name] = tf2::transformToEigen(tf_ref2s);
+      }
+      RCLCPP_INFO(
+          this->get_logger(),
+          "Resolved TF for lidar [%s]: %s -> %s",
+          lidar_name.c_str(), projection_reference_frame_.c_str(), lidar_sensor_frame.c_str());
+    }
+
+    sensor_frame_ = projection_reference_frame_;
+    if (sensor_frame_ == base_ground_frame_) {
+      trans_b2s_.header.frame_id = base_ground_frame_;
+      trans_b2s_.child_frame_id = sensor_frame_;
+      trans_b2s_.transform.translation.x = 0.0;
+      trans_b2s_.transform.translation.y = 0.0;
+      trans_b2s_.transform.translation.z = 0.0;
+      trans_b2s_.transform.rotation.x = 0.0;
+      trans_b2s_.transform.rotation.y = 0.0;
+      trans_b2s_.transform.rotation.z = 0.0;
+      trans_b2s_.transform.rotation.w = 1.0;
+    } else {
+      trans_b2s_ = tf2Buffer_->lookupTransform(
+          base_ground_frame_, sensor_frame_, tf2::TimePointZero);
+    }
+
+    tf2_trans_b2s_.setRotation(tf2::Quaternion(
+        trans_b2s_.transform.rotation.x,
+        trans_b2s_.transform.rotation.y,
+        trans_b2s_.transform.rotation.z,
+        trans_b2s_.transform.rotation.w));
+    tf2_trans_b2s_.setOrigin(tf2::Vector3(
+        trans_b2s_.transform.translation.x,
+        trans_b2s_.transform.translation.y,
+        trans_b2s_.transform.translation.z));
+
+    trans_b2s_map_ = std::move(pending_trans_b2s_map);
+    tf_b2s_eigen_map_ = std::move(pending_tf_b2s_eigen_map);
+    got_baselink2sensor_tf_ = true;
+    return true;
+  }
+  catch (tf2::TransformException& e)
+  {
+    RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "Could not get TF for projection reference frame %s / %s (%s). Did you launch static transform publishers?",
+        projection_reference_frame_.c_str(), base_ground_frame_.c_str(), e.what());
+    return false;
+  }
+}
+
+void ImageProjectionTool::cloudCallback(
+    const sensor_msgs::msg::PointCloud2::SharedPtr laserCloudMsg,
+    const std::string& lidar_name){
+
+  std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+  laser_cloud_msg_map_[lidar_name] = laserCloudMsg;
+  if (!laserCloudMsg->header.frame_id.empty()) {
+    lidar_sensor_frame_map_[lidar_name] = laserCloudMsg->header.frame_id;
+  }
+  has_new_cloud_ = true;
+}
+
+bool ImageProjectionTool::mergeInputClouds(
+    pcl::PointCloud<PointType>::Ptr& merged_cloud,
+    std_msgs::msg::Header& merged_header){
+
+  std::map<std::string, sensor_msgs::msg::PointCloud2::SharedPtr> cloud_msgs_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+    if (!has_new_cloud_) {
+      return false;
+    }
+    cloud_msgs_snapshot = laser_cloud_msg_map_;
+    has_new_cloud_ = false;
+  }
+
+  merged_cloud.reset(new pcl::PointCloud<PointType>());
+  bool has_valid_cloud = false;
+  rclcpp::Time latest_stamp(0, 0, RCL_ROS_TIME);
+
+  for (const auto& [lidar_name, cloud_msg] : cloud_msgs_snapshot) {
+    if (!cloud_msg) {
+      continue;
+    }
+
+    pcl::PointCloud<PointType>::Ptr single_cloud(new pcl::PointCloud<PointType>());
+    pcl::fromROSMsg(*cloud_msg, *single_cloud);
+    std::vector<int> indices;
+    single_cloud->is_dense = false;
+    pcl::removeNaNFromPointCloud(*single_cloud, *single_cloud, indices);
+
+    if (single_cloud->empty()) {
+      continue;
+    }
+
+    if (cloud_msg->header.frame_id != projection_reference_frame_) {
+      auto tf_it = tf_b2s_eigen_map_.find(lidar_name);
+      if (tf_it == tf_b2s_eigen_map_.end()) {
+        RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *clock_, 2000,
+            "Missing cached TF for lidar [%s] (%s -> %s).",
+            lidar_name.c_str(), projection_reference_frame_.c_str(), cloud_msg->header.frame_id.c_str());
+        continue;
+      }
+      pcl::transformPointCloud(*single_cloud, *single_cloud, tf_it->second);
+    }
+
+    *merged_cloud += *single_cloud;
+
+    rclcpp::Time msg_stamp(cloud_msg->header.stamp);
+    if (!has_valid_cloud || msg_stamp > latest_stamp) {
+      latest_stamp = msg_stamp;
+      merged_header = cloud_msg->header;
+    }
+    has_valid_cloud = true;
+  }
+
+  if (!has_valid_cloud || merged_cloud->empty()) {
+    return false;
+  }
+
+  merged_header.frame_id = projection_reference_frame_;
+  merged_cloud->is_dense = true;
+  return true;
+}
+
+void ImageProjectionTool::cloudHandler(){
+
+  pc_valid_ = false;
+
+  if (!allEssentialTFReady()) {
+    return;
+  }
+
+  pcl::PointCloud<PointType>::Ptr merged_cloud;
+  std_msgs::msg::Header merged_header;
+  if (!mergeInputClouds(merged_cloud, merged_header)) {
+    return;
+  }
 
   resetParameters();
 
-  // Copy and remove NAN points
-  pcl::fromROSMsg(*laserCloudMsg, *_laser_cloud_in);
-  std::vector<int> indices;
-  _laser_cloud_in->is_dense = false;
-  pcl::removeNaNFromPointCloud(*_laser_cloud_in, *_laser_cloud_in, indices);
+  // Replace _laser_cloud_in with the merged multi-lidar cloud
+  _laser_cloud_in = merged_cloud;
+
+  sensor_msgs::msg::PointCloud2 merged_cloud_msg;
+  pcl::toROSMsg(*_laser_cloud_in, merged_cloud_msg);
+  merged_cloud_msg.header = merged_header;
+  pub_merged_cloud_->publish(merged_cloud_msg);
   
 
   //@if not stitch, save copy time
@@ -325,9 +587,9 @@ void ImageProjectionTool::cloudHandler(
     return;
   }
 
-  _seg_msg.header = laserCloudMsg->header;
-  _seg_msg.header.stamp = laserCloudMsg->header.stamp;
-  _seg_msg.header.frame_id = laserCloudMsg->header.frame_id;
+  _seg_msg.header = merged_header;
+  _seg_msg.header.stamp = merged_header.stamp;
+  _seg_msg.header.frame_id = merged_header.frame_id;
   
   if(fabs(yaw_correction_)>0){
     geometry_msgs::msg::TransformStamped trans_lidar2horizontal;

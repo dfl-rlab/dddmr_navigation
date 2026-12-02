@@ -1,4 +1,4 @@
-#include "imageProjection.h"
+#include "multiImageProjection.h"
 #include "featureAssociation.h"
 #include <chrono>
 #include <functional>
@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
 
   Channel<ProjectionOut> projection_out_channel(true);
-  auto IP = std::make_shared<ImageProjection>("mcl_ip", projection_out_channel);
+  auto IP = std::make_shared<MultiImageProjection>("mcl_ip", projection_out_channel);
   Channel<AssociationOut> association_out_channel(false);
   auto FA = std::make_shared<FeatureAssociation>("mcl_fa", projection_out_channel, association_out_channel);
   rclcpp::executors::MultiThreadedExecutor executor;
