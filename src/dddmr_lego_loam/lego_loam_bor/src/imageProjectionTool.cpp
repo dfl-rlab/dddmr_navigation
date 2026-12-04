@@ -27,6 +27,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include <random>
+#include <set>
 #include <boost/circular_buffer.hpp>
 #include "imageProjectionTool.h"
 
@@ -611,7 +612,7 @@ void ImageProjectionTool::projectPointCloud() {
   //cv image
   range_mat_removing_moving_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC3); 
   cv::Mat projected_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0,0,0));
-  cv::Mat projected_intensity_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0,0,0));
+  cv::Mat projected_intensity_image(_vertical_scans, _horizontal_scans, CV_32SC1, cv::Scalar(0));
   pcl::PointCloud<pcl::PointXYZI>::Ptr projected_intensity_cloud (new pcl::PointCloud<pcl::PointXYZI>);
   // range image projection
   const size_t cloudSize = _laser_cloud_in->points.size();
@@ -662,11 +663,12 @@ void ImageProjectionTool::projectPointCloud() {
       int img_row = _vertical_scans - 1 - rowIdn;
       projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = color;
 
-      if(thisPoint.intensity > 0){
+      int class_id = static_cast<int>(std::lround(thisPoint.intensity));
+      if (class_id > 0) {
         PointType pt_idx;
         pt_idx.x = thisPoint.x; pt_idx.y = thisPoint.y; pt_idx.z = thisPoint.z;
         pt_idx.intensity = static_cast<float>(img_row) + static_cast<float>(viscolumnIdn) / 10000.0f;
-        projected_intensity_image.at<cv::Vec3b>(img_row, viscolumnIdn) = color;
+        projected_intensity_image.at<int>(img_row, viscolumnIdn) = class_id;
         projected_intensity_cloud->push_back(pt_idx);
       }
     }
@@ -1050,8 +1052,8 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
     //cv::imwrite(intensity_file_name, projected_intensity_stack_result_);
     //RCLCPP_INFO(this->get_logger(), "Saved intensity projected image: %s", intensity_file_name.c_str());
 
-    // Auto-generate polygon annotations for each stacked slice
-    std::vector<std::vector<cv::Point2f>> all_polygons;
+    // Auto-generate polygon annotations for each stacked slice and each class
+    std::vector<std::pair<int, std::vector<cv::Point2f>>> all_polygons;
     int num_slices = projected_intensity_stack_result_.rows / _vertical_scans;
 
     int morph_shape = cv::MORPH_RECT;
@@ -1073,43 +1075,54 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       int y_offset = s * _vertical_scans;
       cv::Mat slice_img = projected_intensity_stack_result_(cv::Rect(0, y_offset, _horizontal_scans, _vertical_scans));
 
-      cv::Mat gray, mask, closed;
-      cv::cvtColor(slice_img, gray, cv::COLOR_BGR2GRAY);
-      cv::threshold(gray, mask, 0, 255, cv::THRESH_BINARY);
-
-      if (apply_morph_close) {
-        cv::Mat padded, closed_padded;
-        // Pad before morphological closing so boundary pixels (e.g. y = _vertical_scans - 1) are not eroded
-        cv::copyMakeBorder(mask, padded, pad_y, pad_y, pad_x, pad_x, cv::BORDER_CONSTANT, cv::Scalar(0));
-        cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
-        closed = closed_padded(cv::Rect(pad_x, pad_y, mask.cols, mask.rows));
-        cv::bitwise_or(closed, mask, closed);
-      } else {
-        closed = mask;
+      std::set<int> class_ids;
+      for (int r = 0; r < slice_img.rows; ++r) {
+        const int* row_ptr = slice_img.ptr<int>(r);
+        for (int c = 0; c < slice_img.cols; ++c) {
+          if (row_ptr[c] > 0) {
+            class_ids.insert(row_ptr[c]);
+          }
+        }
       }
 
-      std::vector<std::vector<cv::Point>> contours;
-      cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+      for (int class_id : class_ids) {
+        cv::Mat mask = (slice_img == class_id);
+        cv::Mat closed;
 
-      for (size_t c = 0; c < contours.size(); ++c) {
-        if (contours[c].size() < 3 || cv::contourArea(contours[c]) < 2.0) {
-          continue;
-        }
-
-        std::vector<cv::Point> poly;
-        cv::approxPolyDP(contours[c], poly, 0.75, true);
-        if (poly.size() < 3) {
-          poly = contours[c];
-        }
-        if (poly.size() < 3) {
-          continue;
+        if (apply_morph_close) {
+          cv::Mat padded, closed_padded;
+          // Pad before morphological closing so boundary pixels (e.g. y = _vertical_scans - 1) are not eroded
+          cv::copyMakeBorder(mask, padded, pad_y, pad_y, pad_x, pad_x, cv::BORDER_CONSTANT, cv::Scalar(0));
+          cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
+          closed = closed_padded(cv::Rect(pad_x, pad_y, mask.cols, mask.rows));
+          cv::bitwise_or(closed, mask, closed);
+        } else {
+          closed = mask;
         }
 
-        std::vector<cv::Point2f> poly_global;
-        for (const auto& pt : poly) {
-          poly_global.emplace_back(static_cast<float>(pt.x), static_cast<float>(pt.y + y_offset));
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+        for (size_t c = 0; c < contours.size(); ++c) {
+          if (contours[c].size() < 3 || cv::contourArea(contours[c]) < 2.0) {
+            continue;
+          }
+
+          std::vector<cv::Point> poly;
+          cv::approxPolyDP(contours[c], poly, 0.75, true);
+          if (poly.size() < 3) {
+            poly = contours[c];
+          }
+          if (poly.size() < 3) {
+            continue;
+          }
+
+          std::vector<cv::Point2f> poly_global;
+          for (const auto& pt : poly) {
+            poly_global.emplace_back(static_cast<float>(pt.x), static_cast<float>(pt.y + y_offset));
+          }
+          all_polygons.emplace_back(class_id, std::move(poly_global));
         }
-        all_polygons.push_back(poly_global);
       }
     }
 
@@ -1121,15 +1134,17 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       json_file << "  \"flags\": {},\n";
       json_file << "  \"shapes\": [\n";
       for (size_t i = 0; i < all_polygons.size(); ++i) {
+        const int class_id = all_polygons[i].first;
+        const auto& poly = all_polygons[i].second;
         json_file << "    {\n";
-        json_file << "      \"label\": \"stair\",\n";
+        json_file << "      \"label\": \"label_" << class_id << "\",\n";
         json_file << "      \"text\": \"\",\n";
         json_file << "      \"points\": [\n";
-        for (size_t j = 0; j < all_polygons[i].size(); ++j) {
+        for (size_t j = 0; j < poly.size(); ++j) {
           json_file << "        [\n";
-          json_file << "          " << all_polygons[i][j].x << ",\n";
-          json_file << "          " << all_polygons[i][j].y << "\n";
-          json_file << "        ]" << (j + 1 < all_polygons[i].size() ? "," : "") << "\n";
+          json_file << "          " << poly[j].x << ",\n";
+          json_file << "          " << poly[j].y << "\n";
+          json_file << "        ]" << (j + 1 < poly.size() ? "," : "") << "\n";
         }
         json_file << "      ],\n";
         json_file << "      \"group_id\": null,\n";
@@ -1201,6 +1216,10 @@ void ImageProjectionTool::cliffSegmentation(
       if (idx < 0) {
         continue;
       }
+      int class_id = projected_intensity_image.at<int>(r, c);
+      if (class_id <= 0) {
+        continue;
+      }
       const auto& p1 = projected_intensity_cloud->points[idx];
 
       for (int dr = -1; dr <= 1; ++dr) {
@@ -1221,14 +1240,17 @@ void ImageProjectionTool::cliffSegmentation(
           if (nidx < 0) {
             continue;
           }
+          if (projected_intensity_image.at<int>(nr, nc) != class_id) {
+            continue;
+          }
           const auto& p2 = projected_intensity_cloud->points[nidx];
 
           float dx = p1.x - p2.x;
           float dy = p1.y - p2.y;
           float dz = p1.z - p2.z;
           if (dx * dx + dy * dy + dz * dz > cliff_dist_thresh_sq) {
-            segmented_image.at<cv::Vec3b>(r, c) = cv::Vec3b(0, 0, 0);
-            segmented_image.at<cv::Vec3b>(nr, nc) = cv::Vec3b(0, 0, 0);
+            segmented_image.at<int>(r, c) = 0;
+            segmented_image.at<int>(nr, nc) = 0;
           }
         }
       }
