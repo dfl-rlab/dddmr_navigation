@@ -1,7 +1,7 @@
 bag_reader:
   ros__parameters:
     use_sim_time: true
-    bag_file_dir: "/root/dddmr_bags/jt128_stair_gz_1"
+    bag_file_dir: "/root/dddmr_bags/"
     bag_format: "mcap"
     odometry_topic: "/odom"
     skip_frame: 1
@@ -36,6 +36,10 @@ lego_loam_ip:
         projected_image_stack_size: 4            # Stack this number of image for yolo11n to inference as time elapsed yolo (only work when TRT is loaded)
         time_step_between_depth_image: 0.2
         to_fa: false
+        auto_label_boundary_enabled: true
+        auto_label_boundary_kernel_width: 5
+        auto_label_boundary_kernel_height: 10
+        auto_label_boundary_kernel_shape: "ellipse" # rect, ellipse, cross
 
         ground_fov_bottom: -0.2617994 # -15deg
         ground_fov_top: -0.087266 # -5deg

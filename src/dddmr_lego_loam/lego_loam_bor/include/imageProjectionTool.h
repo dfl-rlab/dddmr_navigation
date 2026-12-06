@@ -203,6 +203,11 @@ class ImageProjectionTool : public rclcpp::Node
     int auto_label_morph_kernel_height_;
     std::string auto_label_morph_kernel_shape_;
 
+    bool auto_label_boundary_enabled_;
+    int auto_label_boundary_kernel_width_;
+    int auto_label_boundary_kernel_height_;
+    std::string auto_label_boundary_kernel_shape_;
+
     float range_span_{image_projection_utils::kDefaultRangeSpan};
 
 };

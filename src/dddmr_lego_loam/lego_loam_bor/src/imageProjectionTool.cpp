@@ -226,6 +226,24 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   this->declare_parameter("imageProjection.auto_label_morph_kernel_shape", rclcpp::ParameterValue("rect"));
   this->get_parameter("imageProjection.auto_label_morph_kernel_shape", auto_label_morph_kernel_shape_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_morph_kernel_shape: %s", auto_label_morph_kernel_shape_.c_str());
+
+  this->declare_parameter("imageProjection.auto_label_boundary_enabled", rclcpp::ParameterValue(true));
+  this->get_parameter("imageProjection.auto_label_boundary_enabled", auto_label_boundary_enabled_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_enabled: %d", auto_label_boundary_enabled_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_width", rclcpp::ParameterValue(5));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_width", auto_label_boundary_kernel_width_);
+  auto_label_boundary_kernel_width_ = std::max(1, auto_label_boundary_kernel_width_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_width: %d", auto_label_boundary_kernel_width_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_height", rclcpp::ParameterValue(5));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_height", auto_label_boundary_kernel_height_);
+  auto_label_boundary_kernel_height_ = std::max(1, auto_label_boundary_kernel_height_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_height: %d", auto_label_boundary_kernel_height_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_shape", rclcpp::ParameterValue("rect"));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_shape", auto_label_boundary_kernel_shape_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_shape: %s", auto_label_boundary_kernel_shape_.c_str());
   for(int i=0; i<projected_image_stack_size_; i++){
     std::string topic_name = "projected_point_cloud_" + std::to_string(i);
     point_cloud_publishers_vector_.push_back(
@@ -1053,15 +1071,19 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
     //RCLCPP_INFO(this->get_logger(), "Saved intensity projected image: %s", intensity_file_name.c_str());
 
     // Auto-generate polygon annotations for each stacked slice and each class
-    std::vector<std::pair<int, std::vector<cv::Point2f>>> all_polygons;
+    std::vector<std::pair<std::string, std::vector<cv::Point2f>>> all_polygons;
     int num_slices = projected_intensity_stack_result_.rows / _vertical_scans;
 
-    int morph_shape = cv::MORPH_RECT;
-    if (auto_label_morph_kernel_shape_ == "ellipse") {
-      morph_shape = cv::MORPH_ELLIPSE;
-    } else if (auto_label_morph_kernel_shape_ == "cross") {
-      morph_shape = cv::MORPH_CROSS;
-    }
+    auto resolve_morph_shape = [](const std::string& shape_name) -> int {
+      if (shape_name == "ellipse") {
+        return cv::MORPH_ELLIPSE;
+      } else if (shape_name == "cross") {
+        return cv::MORPH_CROSS;
+      }
+      return cv::MORPH_RECT;
+    };
+
+    const int morph_shape = resolve_morph_shape(auto_label_morph_kernel_shape_);
     const bool apply_morph_close = (auto_label_morph_kernel_width_ > 1 || auto_label_morph_kernel_height_ > 1);
     const int pad_x = auto_label_morph_kernel_width_ / 2 + 1;
     const int pad_y = auto_label_morph_kernel_height_ / 2 + 1;
@@ -1070,6 +1092,43 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       close_kernel = cv::getStructuringElement(
         morph_shape, cv::Size(auto_label_morph_kernel_width_, auto_label_morph_kernel_height_));
     }
+
+    const bool generate_boundaries =
+      auto_label_boundary_enabled_ &&
+      (auto_label_boundary_kernel_width_ > 1 || auto_label_boundary_kernel_height_ > 1);
+    cv::Mat boundary_kernel;
+    if (generate_boundaries) {
+      const int boundary_morph_shape = resolve_morph_shape(auto_label_boundary_kernel_shape_);
+      boundary_kernel = cv::getStructuringElement(
+        boundary_morph_shape, cv::Size(auto_label_boundary_kernel_width_, auto_label_boundary_kernel_height_));
+    }
+
+    auto extract_polygons = [&](const cv::Mat& binary_mask, const std::string& label, int y_offset) {
+      std::vector<std::vector<cv::Point>> contours;
+      cv::findContours(binary_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+      for (size_t c = 0; c < contours.size(); ++c) {
+        if (contours[c].size() < 3 || cv::contourArea(contours[c]) < 2.0) {
+          continue;
+        }
+
+        std::vector<cv::Point> poly;
+        cv::approxPolyDP(contours[c], poly, 0.75, true);
+        if (poly.size() < 3) {
+          poly = contours[c];
+        }
+        if (poly.size() < 3) {
+          continue;
+        }
+
+        std::vector<cv::Point2f> poly_global;
+        poly_global.reserve(poly.size());
+        for (const auto& pt : poly) {
+          poly_global.emplace_back(static_cast<float>(pt.x), static_cast<float>(pt.y + y_offset));
+        }
+        all_polygons.emplace_back(label, std::move(poly_global));
+      }
+    };
 
     for (int s = 0; s < num_slices; ++s) {
       int y_offset = s * _vertical_scans;
@@ -1085,6 +1144,7 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
         }
       }
 
+      std::map<int, cv::Mat> closed_masks;
       for (int class_id : class_ids) {
         cv::Mat mask = (slice_img == class_id);
         cv::Mat closed;
@@ -1100,28 +1160,31 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
           closed = mask;
         }
 
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+        extract_polygons(closed, "label_" + std::to_string(class_id), y_offset);
+        if (generate_boundaries) {
+          closed_masks.emplace(class_id, std::move(closed));
+        }
+      }
 
-        for (size_t c = 0; c < contours.size(); ++c) {
-          if (contours[c].size() < 3 || cv::contourArea(contours[c]) < 2.0) {
-            continue;
-          }
+      if (generate_boundaries && closed_masks.size() >= 2) {
+        std::map<int, cv::Mat> dilated_masks;
+        for (const auto& [class_id, closed_mask] : closed_masks) {
+          cv::Mat dilated;
+          cv::dilate(closed_mask, dilated, boundary_kernel, cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+          dilated_masks.emplace(class_id, std::move(dilated));
+        }
 
-          std::vector<cv::Point> poly;
-          cv::approxPolyDP(contours[c], poly, 0.75, true);
-          if (poly.size() < 3) {
-            poly = contours[c];
+        for (auto it_a = dilated_masks.begin(); it_a != dilated_masks.end(); ++it_a) {
+          for (auto it_b = std::next(it_a); it_b != dilated_masks.end(); ++it_b) {
+            cv::Mat boundary_mask;
+            cv::bitwise_and(it_a->second, it_b->second, boundary_mask);
+            if (cv::countNonZero(boundary_mask) == 0) {
+              continue;
+            }
+            const std::string boundary_label =
+              "boundary_" + std::to_string(it_a->first) + "_" + std::to_string(it_b->first);
+            extract_polygons(boundary_mask, boundary_label, y_offset);
           }
-          if (poly.size() < 3) {
-            continue;
-          }
-
-          std::vector<cv::Point2f> poly_global;
-          for (const auto& pt : poly) {
-            poly_global.emplace_back(static_cast<float>(pt.x), static_cast<float>(pt.y + y_offset));
-          }
-          all_polygons.emplace_back(class_id, std::move(poly_global));
         }
       }
     }
@@ -1134,10 +1197,10 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       json_file << "  \"flags\": {},\n";
       json_file << "  \"shapes\": [\n";
       for (size_t i = 0; i < all_polygons.size(); ++i) {
-        const int class_id = all_polygons[i].first;
+        const std::string& label = all_polygons[i].first;
         const auto& poly = all_polygons[i].second;
         json_file << "    {\n";
-        json_file << "      \"label\": \"label_" << class_id << "\",\n";
+        json_file << "      \"label\": \"" << label << "\",\n";
         json_file << "      \"text\": \"\",\n";
         json_file << "      \"points\": [\n";
         for (size_t j = 0; j < poly.size(); ++j) {
