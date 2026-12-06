@@ -1,0 +1,11 @@
+# Preview discovered bags and target folders
+python3 batch_bag_lidar2depthimg.py --dry-run
+
+# Run sequentially with defaults (/root/dddmr_dataset/lite3_collection -> .../labeled_dataset)
+python3 batch_bag_lidar2depthimg.py
+
+# Run with 4 parallel workers (each uses an isolated ROS_DOMAIN_ID)
+python3 batch_bag_lidar2depthimg.py --workers 4
+
+# Optional: specify a custom YAML config path
+python3 batch_bag_lidar2depthimg.py --config /path/to/loam_bag_lidar2depthimg_config.yaml
