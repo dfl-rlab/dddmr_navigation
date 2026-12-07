@@ -3,6 +3,12 @@
 **Open-Source 3D Autonomous Navigation & Semantic SLAM Stack for Mobile Robots, Quadrupeds & Humanoids**
 
 <p align="center">
+  <a href="https://github.com/dfl-rlab/dddmr_navigation/releases"><img src="https://img.shields.io/badge/Release-v1.3.0-blue.svg" alt="Release v1.3.0"/></a>
+  <a href="https://github.com/dfl-rlab/dddmr_navigation/tree/main/dddmr_docker"><img src="https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-22314E.svg?logo=ros&logoColor=white" alt="ROS 2 Humble | Jazzy"/></a>
+  <a href="https://github.com/dfl-rlab/dddmr_navigation/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-BSD%203--Clause-green.svg" alt="License: BSD 3-Clause"/></a>
+</p>
+
+<p align="center">
   <a href="#-latest-release-v130--multi-lidar--dynamic-free-semantic-3d-mapping">Latest Release (v1.3.0)</a> •
   <a href="#-stable-pillars-architecture--packages">Architecture & Packages</a> •
   <a href="#-versioned-releases-milestone-timeline">Release History</a> •
@@ -24,27 +30,50 @@
 
 ## 🚀 Latest Release: `v1.3.0` — Multi-LiDAR & Dynamic-Free Semantic 3D Mapping
 
-Real-world 3D maps usually fail for two opposite reasons: **missing geometry** from single-sensor blind spots, and **corrupted geometry** from moving objects leaving ghost trails in the map. `v1.3.0` solves both inside the same unified range-image SLAM pipeline:
-
-- **Complete Coverage — Multi-LiDAR 3D Mapping (`MultiImageProjection`):** Dynamically subscribe to multiple LiDARs via YAML configuration, transform and fuse clouds into a single reference frame (`odom_child_frame`), and project them into one unified range image for blind-spot-free 3D mapping and bag playback (`lego_loam_multi_lidar_bag_node`).
-- **Clean Maps — Camera-Free YOLO Dynamic Object Removal (TensorRT):** Run real-time TensorRT YOLO segmentation directly on temporally stacked LiDAR depth images (`vstack`) to mask out moving objects (e.g., walking people) *before* scan registration—preventing ghost obstacles from being baked into the map in any lighting, with zero camera–LiDAR calibration.
+Real-world 3D maps usually fail for two opposite reasons: **missing geometry** from single-sensor blind spots, and **corrupted geometry** from moving objects leaving ghost trails in the map. `v1.3.0` solves both inside the same unified range-image SLAM pipeline.
 
 > **Unified Architecture:** Both single-LiDAR and multi-LiDAR inputs project into the same spherical range-image representation (`ImageProjection` / `MultiImageProjection`), so YOLO dynamic-object filtering works natively on single-LiDAR rigs today and scales directly to multi-LiDAR setups.
 
-<table align='center'>
-  <tr width="40%">
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_projection.png" width="400" height="260"/><p align='center'>Front and back lidar projection</p></td>
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_gazebo.gif" width="400" height="260"/><p align='center'>Lite3 with front and rear lidars</p></td>
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/front_lidar_mapping.git" width="400" height="260"/><p align='center'>Loop closed only when pose revisit.</p></td>
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_mapping.gif" width="400" height="260"/><p align='center'>Loop closed majority of time since front and rear cross validated</p></td>
+### 📡 Complete Coverage — Multi-LiDAR 3D Mapping (`MultiImageProjection`)
+Dynamically subscribe to multiple LiDARs via YAML configuration, transform and fuse clouds into a single reference frame (`odom_child_frame`), and project them into one unified range image for blind-spot-free 3D mapping and bag playback (`lego_loam_multi_lidar_bag_node`).
+
+<table width="100%" align="center">
+  <tr>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_projection.png" width="100%"/><p align="center"><b>Unified Dual-LiDAR Projection</b> — Front and rear scans fused into a single spherical range image</p></td>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_gazebo.gif" width="100%"/><p align="center"><b>Dual-LiDAR Quadruped Rig</b> — Lite3 equipped with front and rear LiDARs in Gazebo</p></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/front_lidar_mapping.gif" width="100%"/><p align="center"><b>Single Front LiDAR</b> — Loop closure triggers only when revisiting a prior pose</p></td>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/dual_lidar_mapping.gif" width="100%"/><p align="center"><b>Dual Front & Rear LiDARs</b> — Frequent loop closures enabled by front-and-rear cross-validation</p></td>
   </tr>
 </table>
 
-<table align='center'>
-  <tr width="40%">
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/yolo_lego_loam.gif" width="400" height="260"/><p align='center'>Semantic SLAM with with YOLOv11</p></td>
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/no_yolo_lego_loam.png" width="400" height="260"/><p align='center'>Trandition MApping — Human being SLAMed in the map</p></td>
-    <td width="40%"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/yolo_lego_loam.png" width="400" height="260"/><p align='center'>YOLO Depth-Image Mapping — real-time moving-object removal so pedestrians never pollute the 3D map</p></td>
+### 🧹 Clean Maps — Camera-Free YOLO Dynamic Object Removal (TensorRT)
+Run real-time TensorRT YOLO segmentation directly on temporally stacked LiDAR depth images (`vstack`) to mask out moving objects (e.g., walking people) *before* scan registration—preventing ghost obstacles from being baked into the map in any lighting, with zero camera–LiDAR calibration.
+
+<table width="100%" align="center">
+  <tr>
+    <th colspan="2" align="center">🎥 Real-Time TensorRT YOLOv11 Semantic SLAM</th>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/yolo_lego_loam.gif" width="85%"/>
+      <p align="center"><b>Live Depth-Image Segmentation</b> — Real-time dynamic-object masking directly on stacked LiDAR range images</p>
+    </td>
+  </tr>
+  <tr>
+    <th width="50%" align="center">❌ Without Filtering (Standard Mapping)</th>
+    <th width="50%" align="center">✅ With TensorRT YOLOv11 Filtering</th>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/no_yolo_lego_loam.png" width="100%"/>
+      <p align="center">Walking pedestrians leave ghost trails baked into the 3D map</p>
+    </td>
+    <td width="50%" align="center">
+      <img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_lego_loam_bor/yolo_lego_loam.png" width="100%"/>
+      <p align="center">Moving pedestrians are removed before registration for a clean 3D map</p>
+    </td>
   </tr>
 </table>
 
@@ -70,17 +99,15 @@ Every release of `dddmr_navigation` builds on five permanent, modular pillars:
 | **5. Tooling, Sim & CI/CD** | [`dddmr_beginner_guide`](https://github.com/dfl-rlab/dddmr_navigation/tree/main/src/dddmr_beginner_guide), [`dddmr_rviz_tools`](https://github.com/dfl-rlab/dddmr_navigation/tree/main/src/dddmr_rviz_tools), [`CICD_setup`](https://github.com/dfl-rlab/dddmr_navigation/tree/main/CICD_setup) | Gazebo quadruped demos (Go2 & Lite3), RViz point-cloud/pose-graph tools, auto-labeling tool, automated tilted-LiDAR CI/CD |
 
 ### Core Capabilities in Action
-<table align="center">
+<table width="100%" align="center">
   <tr>
-    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/multilevel_map.gif" width="380" height="240"/><p>Multilevel 3D Mapping</p></td>
-    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/mapping_navigating.gif" width="380" height="240"/><p>Navigating While Mapping</p></td>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/multilevel_map.gif" width="100%"/><p align="center"><b>Multilevel 3D Mapping</b></p></td>
+    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/obstacle_avoidance.gif" width="100%"/><p align="center"><b>3D Obstacle Avoidance on Ramps</b></p></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/obstacle_avoidance.gif" width="380" height="240"/><p>3D Obstacle Avoidance on Ramps</p></td>
-    <td width="50%" align="center">
-      <!-- TODO: Replace placeholder URL with your v1.2.2 Obstacle Avoidance on Stairs GIF (recommended: 380x240) -->
-      <img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/v1_2_2_obstacle_avoidance_on_stairs.gif" width="380" height="240" alt="PLACEHOLDER: 3D Obstacle Avoidance on Stairs"/>
-      <p><b>[PLACEHOLDER — GIF #4]</b> 3D Obstacle Avoidance on Stairs (<code>v1.2.2</code>)</p>
+    <td colspan="2" align="center">
+      <img src="https://github.com/dfl-rlab/dddmr_documentation_materials/blob/main/dddmr_navigation/obstacle_avoidance_on_stairs.gif" width="85%" alt="3D Obstacle Avoidance on Stairs"/>
+      <p align="center"><b>3D Obstacle Avoidance on Stairs (<code>v1.2.2</code>)</b></p>
     </td>
   </tr>
 </table>
@@ -112,14 +139,14 @@ Each release compounds on top of previous milestones without replacing them:
 
 | Release | Headline Capability | Highlights & Demo |
 | :--- | :--- | :--- |
-| **`v1.3.0`** *(Current)* | **Multi-LiDAR & Dynamic-Free Semantic 3D Mapping** | Multi-LiDAR TF fusion (`MultiImageProjection`), multi-LiDAR bag mapping node (`lego_loam_multi_lidar_bag_node`), and camera-free TensorRT YOLO dynamic-object removal on stacked range images so moving objects don't pollute the 3D map. |
+| [**`v1.3.0`**](https://github.com/dfl-rlab/dddmr_navigation/releases/tag/v1.3.0) *(Current)* | **Multi-LiDAR & Dynamic-Free Semantic 3D Mapping** | Multi-LiDAR TF fusion (`MultiImageProjection`), multi-LiDAR bag mapping node (`lego_loam_multi_lidar_bag_node`), and camera-free TensorRT YOLO dynamic-object removal on stacked range images so moving objects don't pollute the 3D map. |
 | [`v1.2.2`](https://github.com/dfl-rlab/dddmr_navigation/releases/tag/v1.2.2) | **Multi-Floor Quadruped Stair Navigation & Obstacle Avoidance** | End-to-end autonomous multi-floor stair climbing on Lite3 using TensorRT YOLO depth-image segmentation to exclude traversable stairs while still detecting and avoiding real obstacles placed on the stairs. |
 | [`v1.1.1`](https://github.com/dfl-rlab/dddmr_navigation/releases/tag/v1.1.1) | **CI/CD Tilted-LiDAR Suite & Unitree Go2 Simulator** | Automated CI/CD verification across flat, 45°-tilted, and 180°-rolled LiDAR mounts (`Airy`, `C16`, `Mid360`) plus full Unitree Go2 Gazebo 3D navigation integration. |
 | [`v1.0.0`](https://github.com/dfl-rlab/dddmr_navigation/releases/tag/v1.0.0) | **Core 3D Navigation Stack** | Complete 3D SLAM, 3D MCL localization, 3D perception marking/clearing, and 3D global/local planning for multi-level & ramp environments. |
 
 ### Past Milestone Showcases
 
-<details open>
+<details>
 <summary><b>🪜 v1.2.2 — Multi-Floor Quadruped Stair Navigation & Obstacle Avoidance (YOLO + TensorRT)</b></summary>
 <br/>
 <p align="center">

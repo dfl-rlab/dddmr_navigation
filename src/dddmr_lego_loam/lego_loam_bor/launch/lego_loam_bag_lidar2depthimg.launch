@@ -9,6 +9,6 @@
   </node>
   
   <!-- Just need to change x,y,z, yaw, pitch, roll, becasue we overwrite frame to lidar-->
-  <node pkg="tf2_ros" exec="static_transform_publisher" name="sensor2baselink"  args="0.0 0 1.69 0.0 0.7853981 0 base_link lidar" />
+  <node pkg="tf2_ros" exec="static_transform_publisher" name="sensor2baselink"  args="0.0 0 1.69 0.0 1.5707 0 base_link dome_lidar" />
 
 </launch>
