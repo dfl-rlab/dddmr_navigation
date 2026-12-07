@@ -137,7 +137,7 @@ def generate_test_description():
 
   lego_loam_bag_node = Node(
     package="lego_loam_bor",
-    executable="lego_loam_bag",
+    executable="lego_loam_multi_lidar_bag_node",
     output="screen",
     parameters = [the_yaml]
   )  
@@ -145,7 +145,7 @@ def generate_test_description():
   shutdown_on_crash = RegisterEventHandler(
       event_handler=OnProcessExit(
           target_action=lego_loam_bag_node,
-          on_exit=lambda event, context: EmitEvent(event=Shutdown(reason='lego_loam_bag node crashed')) if event.returncode != 0 else None
+          on_exit=lambda event, context: EmitEvent(event=Shutdown(reason='lego_loam_multi_lidar_bag_node crashed')) if event.returncode != 0 else None
       )
   )
   

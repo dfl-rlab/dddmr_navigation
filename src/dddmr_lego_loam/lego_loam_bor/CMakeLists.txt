@@ -124,6 +124,7 @@ if(TRT_ENABLED)
   add_library(image_projection SHARED
     src/imageProjection.cpp
     src/imageProjectionTool.cpp
+    src/multiImageProjection.cpp
   )
   
   target_link_libraries(image_projection
@@ -145,6 +146,7 @@ else()
   add_library(image_projection SHARED
     src/imageProjection.cpp
     src/imageProjectionTool.cpp
+    src/multiImageProjection.cpp
   )
   target_link_libraries(image_projection
     ${PCL_LIBRARIES}
@@ -262,6 +264,22 @@ target_link_libraries(lego_loam_bag
   gtsam
 )
 ament_target_dependencies(lego_loam_bag
+  ${dependencies}
+)
+
+#lego loam multi lidar bag node
+add_executable(lego_loam_multi_lidar_bag_node
+  src/lego_loam_multi_lidar_bag_node.cpp
+)
+target_link_libraries(lego_loam_multi_lidar_bag_node 
+  interactive_pose_graph_editor
+  image_projection
+  feature_association
+  map_optimization
+  lego_loam_map_visualization
+  gtsam
+)
+ament_target_dependencies(lego_loam_multi_lidar_bag_node
   ${dependencies}
 )
 
@@ -450,6 +468,7 @@ install(TARGETS
   mcl_feature
   lego_loam
   lego_loam_bag
+  lego_loam_multi_lidar_bag_node
   pose_graph_editor_node
   pointcloud2occupancy
   optimized_icp_gn_playground_key2key

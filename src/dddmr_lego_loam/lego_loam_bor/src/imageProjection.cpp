@@ -536,36 +536,9 @@ void ImageProjection::projectPointCloud() {
     //@ to visualize the depth image more intuitively, we make line 0 to the last row (bottom row in projected in line 0)
 
     if (rowIdn >= 0 && rowIdn < _vertical_scans && viscolumnIdn >= 0 && viscolumnIdn < _horizontal_scans) {
-      float range_span = 50.0f;
-      float norm = (range) / range_span;
-      norm = std::max(0.0f, std::min(1.0f, norm));
-
-      // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-      uint8_t b = 0, g = 0, r = 0;
-      if (norm < 0.25f) {
-        float f = norm / 0.25f;
-        b = 255;
-        g = static_cast<uint8_t>(f * 255.0f);
-        r = 0;
-      } else if (norm < 0.5f) {
-        float f = (norm - 0.25f) / 0.25f;
-        b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        g = 255;
-        r = 0;
-      } else if (norm < 0.75f) {
-        float f = (norm - 0.5f) / 0.25f;
-        b = 0;
-        g = 255;
-        r = static_cast<uint8_t>(f * 255.0f);
-      } else {
-        float f = (norm - 0.75f) / 0.25f;
-        b = 0;
-        g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        r = 255;
-      }
-
       int img_row = _vertical_scans - 1 - rowIdn;
-      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+        image_projection_utils::rangeToBGR(range);
     }
 
     thisPoint.intensity = (float)rowIdn + (float)viscolumnIdn / 10000.0;
@@ -819,20 +792,23 @@ void ImageProjection::zPitchRollFeatureRemoval() {
 #ifdef TRT_ENABLED
       // TRT object detection to remove things we dont want to use for SLAM, such as moving object
       if(is_trt_engine_exist_ && projected_image_queue_.size()==projected_image_stack_size_){
-        // it was generated as _range_mat(rowIdn, viscolumnIdn) = range;
-        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(_vertical_scans - i, j);
+        // it was generated as img_row = _vertical_scans - 1 - rowIdn
+        const int img_row = _vertical_scans - 1 - static_cast<int>(i);
+        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(img_row, j);
         if(pixel > 0){
           _label_mat(i, j) = -1;
           _ground_mat(i, j) = -1;
           _label_mat(i+1, j) = -1;
-          yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          if (pcl::isFinite(_full_cloud->points[lowerInd])) {
+            yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          }
           in_ground_fov = false;
         }
-        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(_vertical_scans - i, j);
+        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(img_row, j);
         if(i<2 || objects_excluding_pixel > 0){
           //exclude last line, because labeling is difficult to label first line
         }
-        else{
+        else if (pcl::isFinite(_full_cloud->points[lowerInd])){
           objects_excluding_cloud_->push_back(_full_cloud->points[lowerInd]);
         }
       }

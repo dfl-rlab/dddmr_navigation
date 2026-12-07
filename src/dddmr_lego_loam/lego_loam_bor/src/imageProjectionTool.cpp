@@ -27,13 +27,14 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include <random>
+#include <set>
 #include <boost/circular_buffer.hpp>
 #include "imageProjectionTool.h"
 
 using std::placeholders::_1;
 
 ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut>& output_channel)
-    : Node(name), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false)
+    : Node(name), pc_valid_(false), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false), has_new_cloud_(false)
 {
 
   //supress the no intensity found log
@@ -47,10 +48,7 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   tf_static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
   _pub_projected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_image", 1);
   _pub_projected_selected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_selected_image", 1);
-
-  _sub_laser_cloud = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-        "lslidar_point_cloud", rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort(), 
-        std::bind(&ImageProjectionTool::cloudHandler, this, std::placeholders::_1));
+  pub_merged_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("merged_cloud", 1);
   
   pub_annotated_img_ = this->create_publisher<sensor_msgs::msg::Image>("annotated_image", 1);
   
@@ -102,6 +100,17 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   declare_parameter("laser.base_ground_frame", rclcpp::ParameterValue("base_link"));
   this->get_parameter("laser.base_ground_frame", base_ground_frame_);
   RCLCPP_INFO(this->get_logger(), "laser.base_ground_frame: %s", base_ground_frame_.c_str());
+
+  declare_parameter("laser.odom_child_frame", rclcpp::ParameterValue(base_ground_frame_));
+  this->get_parameter("laser.odom_child_frame", odom_child_frame_);
+  RCLCPP_INFO(this->get_logger(), "laser.odom_child_frame: %s", odom_child_frame_.c_str());
+
+  declare_parameter("laser.projection_reference_frame", rclcpp::ParameterValue(""));
+  this->get_parameter("laser.projection_reference_frame", projection_reference_frame_);
+  if (projection_reference_frame_.empty()) {
+    projection_reference_frame_ = odom_child_frame_;
+  }
+  RCLCPP_INFO(this->get_logger(), "laser.projection_reference_frame: %s", projection_reference_frame_.c_str());
   
   declare_parameter("imageProjection.maximum_detection_range", rclcpp::ParameterValue(0.0));
   this->get_parameter("imageProjection.maximum_detection_range", _maximum_detection_range);
@@ -217,6 +226,24 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   this->declare_parameter("imageProjection.auto_label_morph_kernel_shape", rclcpp::ParameterValue("rect"));
   this->get_parameter("imageProjection.auto_label_morph_kernel_shape", auto_label_morph_kernel_shape_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_morph_kernel_shape: %s", auto_label_morph_kernel_shape_.c_str());
+
+  this->declare_parameter("imageProjection.auto_label_boundary_enabled", rclcpp::ParameterValue(true));
+  this->get_parameter("imageProjection.auto_label_boundary_enabled", auto_label_boundary_enabled_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_enabled: %d", auto_label_boundary_enabled_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_width", rclcpp::ParameterValue(5));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_width", auto_label_boundary_kernel_width_);
+  auto_label_boundary_kernel_width_ = std::max(1, auto_label_boundary_kernel_width_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_width: %d", auto_label_boundary_kernel_width_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_height", rclcpp::ParameterValue(5));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_height", auto_label_boundary_kernel_height_);
+  auto_label_boundary_kernel_height_ = std::max(1, auto_label_boundary_kernel_height_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_height: %d", auto_label_boundary_kernel_height_);
+
+  this->declare_parameter("imageProjection.auto_label_boundary_kernel_shape", rclcpp::ParameterValue("rect"));
+  this->get_parameter("imageProjection.auto_label_boundary_kernel_shape", auto_label_boundary_kernel_shape_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_shape: %s", auto_label_boundary_kernel_shape_.c_str());
   for(int i=0; i<projected_image_stack_size_; i++){
     std::string topic_name = "projected_point_cloud_" + std::to_string(i);
     point_cloud_publishers_vector_.push_back(
@@ -250,6 +277,53 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   zmax_ = 50.0f;
   zmin_ = -50.0f;
   tf2_trans_b2s_.setIdentity();
+
+  // Subscribe to configured lidars keyed by lidar name
+  std::vector<std::string> default_lidars = {"lslidar"};
+  this->declare_parameter("lidars", default_lidars);
+  this->get_parameter("lidars", lidar_names_);
+
+  if (lidar_names_.empty()) {
+    RCLCPP_WARN(this->get_logger(), "Parameter 'lidars' is empty; no point cloud subscribers created.");
+  }
+
+  for (const auto& lidar_name : lidar_names_) {
+    if (lidar_name.empty() || sub_laser_cloud_map_.count(lidar_name) > 0) {
+      continue;
+    }
+
+    std::string topic_param = lidar_name + ".topic";
+    std::string default_topic = (lidar_name == "lslidar") ? "lslidar_point_cloud" : lidar_name;
+    this->declare_parameter(topic_param, rclcpp::ParameterValue(default_topic));
+    std::string topic_name;
+    this->get_parameter(topic_param, topic_name);
+    RCLCPP_INFO(this->get_logger(), "Lidar [%s] subscribing to topic: %s", lidar_name.c_str(), topic_name.c_str());
+
+    lidar_topic_map_[lidar_name] = topic_name;
+    laser_cloud_msg_map_[lidar_name] = nullptr;
+
+    std::function<void(const sensor_msgs::msg::PointCloud2::SharedPtr)> cb =
+        std::bind(&ImageProjectionTool::cloudCallback, this, std::placeholders::_1, lidar_name);
+    sub_laser_cloud_map_[lidar_name] = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        topic_name,
+        rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort(),
+        cb);
+  }
+
+  declare_parameter("imageProjection.cloud_handler_frequency", rclcpp::ParameterValue(10.0));
+  this->get_parameter("imageProjection.cloud_handler_frequency", cloud_handler_frequency_);
+  if (cloud_handler_frequency_ <= 0.0) {
+    cloud_handler_frequency_ = 10.0;
+  }
+  RCLCPP_INFO(this->get_logger(), "imageProjection.cloud_handler_frequency: %.2f", cloud_handler_frequency_);
+
+  cloud_handler_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  auto cloud_handler_period = std::chrono::milliseconds(
+      std::max(1, static_cast<int>(1000.0 / cloud_handler_frequency_)));
+  cloud_handler_timer_ = this->create_wall_timer(
+      cloud_handler_period,
+      std::bind(&ImageProjectionTool::cloudHandler, this),
+      cloud_handler_cb_group_);
 }
 
 
@@ -287,16 +361,223 @@ void ImageProjectionTool::resetParameters() {
   _seg_msg.segmented_cloud_range.assign(cloud_size_, 0);
 }
 
-void ImageProjectionTool::cloudHandler(
-    const sensor_msgs::msg::PointCloud2::SharedPtr laserCloudMsg){
+void ImageProjectionTool::tfInitial(){
+
+  //@Initialize transform listener and broadcaster
+  tf_listener_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  tf2Buffer_ = std::make_shared<tf2_ros::Buffer>(this->get_clock());
+  auto timer_interface = std::make_shared<tf2_ros::CreateTimerROS>(
+    this->get_node_base_interface(),
+    this->get_node_timers_interface(),
+    tf_listener_group_);
+  tf2Buffer_->setCreateTimerInterface(timer_interface);
+  tfl_ = std::make_shared<tf2_ros::TransformListener>(*tf2Buffer_);
+}
+
+bool ImageProjectionTool::allEssentialTFReady(){
+
+  if (got_baselink2sensor_tf_) {
+    return true;
+  }
+
+  if (sub_laser_cloud_map_.empty()) {
+    RCLCPP_ERROR_THROTTLE(this->get_logger(), *clock_, 2000, "No lidars configured in sub_laser_cloud_map_.");
+    return false;
+  }
+
+  std::map<std::string, std::string> sensor_frame_map_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+    sensor_frame_map_snapshot = lidar_sensor_frame_map_;
+  }
+
+  // Sanity check: wait until every configured lidar has reported its sensor frame
+  if (sensor_frame_map_snapshot.size() != sub_laser_cloud_map_.size()) {
+    RCLCPP_INFO_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "Waiting for all lidar sensor frames (%zu / %zu received).",
+        sensor_frame_map_snapshot.size(), sub_laser_cloud_map_.size());
+    return false;
+  }
+
+  if (!tf2Buffer_) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *clock_, 2000, "TF2 buffer not initialized yet.");
+    return false;
+  }
+
+  try
+  {
+    if (sensor_frame_map_snapshot.size() == 1) {
+      projection_reference_frame_ = sensor_frame_map_snapshot.begin()->second;
+      RCLCPP_INFO(
+          this->get_logger(),
+          "Single lidar detected; automatically setting projection_reference_frame to sensor frame: %s",
+          projection_reference_frame_.c_str());
+    }
+
+    std::map<std::string, geometry_msgs::msg::TransformStamped> pending_trans_b2s_map;
+    std::map<std::string, Eigen::Affine3d> pending_tf_b2s_eigen_map;
+
+    for (const auto& [lidar_name, lidar_sensor_frame] : sensor_frame_map_snapshot) {
+      if (lidar_sensor_frame == projection_reference_frame_) {
+        geometry_msgs::msg::TransformStamped identity_tf;
+        identity_tf.header.frame_id = projection_reference_frame_;
+        identity_tf.child_frame_id = lidar_sensor_frame;
+        identity_tf.transform.rotation.w = 1.0;
+        pending_trans_b2s_map[lidar_name] = identity_tf;
+        pending_tf_b2s_eigen_map[lidar_name] = Eigen::Affine3d::Identity();
+      } else {
+        geometry_msgs::msg::TransformStamped tf_ref2s = tf2Buffer_->lookupTransform(
+            projection_reference_frame_, lidar_sensor_frame, tf2::TimePointZero);
+        pending_trans_b2s_map[lidar_name] = tf_ref2s;
+        pending_tf_b2s_eigen_map[lidar_name] = tf2::transformToEigen(tf_ref2s);
+      }
+      RCLCPP_INFO(
+          this->get_logger(),
+          "Resolved TF for lidar [%s]: %s -> %s",
+          lidar_name.c_str(), projection_reference_frame_.c_str(), lidar_sensor_frame.c_str());
+    }
+
+    sensor_frame_ = projection_reference_frame_;
+    if (sensor_frame_ == base_ground_frame_) {
+      trans_b2s_.header.frame_id = base_ground_frame_;
+      trans_b2s_.child_frame_id = sensor_frame_;
+      trans_b2s_.transform.translation.x = 0.0;
+      trans_b2s_.transform.translation.y = 0.0;
+      trans_b2s_.transform.translation.z = 0.0;
+      trans_b2s_.transform.rotation.x = 0.0;
+      trans_b2s_.transform.rotation.y = 0.0;
+      trans_b2s_.transform.rotation.z = 0.0;
+      trans_b2s_.transform.rotation.w = 1.0;
+    } else {
+      trans_b2s_ = tf2Buffer_->lookupTransform(
+          base_ground_frame_, sensor_frame_, tf2::TimePointZero);
+    }
+
+    tf2_trans_b2s_.setRotation(tf2::Quaternion(
+        trans_b2s_.transform.rotation.x,
+        trans_b2s_.transform.rotation.y,
+        trans_b2s_.transform.rotation.z,
+        trans_b2s_.transform.rotation.w));
+    tf2_trans_b2s_.setOrigin(tf2::Vector3(
+        trans_b2s_.transform.translation.x,
+        trans_b2s_.transform.translation.y,
+        trans_b2s_.transform.translation.z));
+
+    trans_b2s_map_ = std::move(pending_trans_b2s_map);
+    tf_b2s_eigen_map_ = std::move(pending_tf_b2s_eigen_map);
+    got_baselink2sensor_tf_ = true;
+    return true;
+  }
+  catch (tf2::TransformException& e)
+  {
+    RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "Could not get TF for projection reference frame %s / %s (%s). Did you launch static transform publishers?",
+        projection_reference_frame_.c_str(), base_ground_frame_.c_str(), e.what());
+    return false;
+  }
+}
+
+void ImageProjectionTool::cloudCallback(
+    const sensor_msgs::msg::PointCloud2::SharedPtr laserCloudMsg,
+    const std::string& lidar_name){
+
+  std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+  laser_cloud_msg_map_[lidar_name] = laserCloudMsg;
+  if (!laserCloudMsg->header.frame_id.empty()) {
+    lidar_sensor_frame_map_[lidar_name] = laserCloudMsg->header.frame_id;
+  }
+  has_new_cloud_ = true;
+}
+
+bool ImageProjectionTool::mergeInputClouds(
+    pcl::PointCloud<PointType>::Ptr& merged_cloud,
+    std_msgs::msg::Header& merged_header){
+
+  std::map<std::string, sensor_msgs::msg::PointCloud2::SharedPtr> cloud_msgs_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+    if (!has_new_cloud_) {
+      return false;
+    }
+    cloud_msgs_snapshot = laser_cloud_msg_map_;
+    has_new_cloud_ = false;
+  }
+
+  merged_cloud.reset(new pcl::PointCloud<PointType>());
+  bool has_valid_cloud = false;
+  rclcpp::Time latest_stamp(0, 0, RCL_ROS_TIME);
+
+  for (const auto& [lidar_name, cloud_msg] : cloud_msgs_snapshot) {
+    if (!cloud_msg) {
+      continue;
+    }
+
+    pcl::PointCloud<PointType>::Ptr single_cloud(new pcl::PointCloud<PointType>());
+    pcl::fromROSMsg(*cloud_msg, *single_cloud);
+    std::vector<int> indices;
+    single_cloud->is_dense = false;
+    pcl::removeNaNFromPointCloud(*single_cloud, *single_cloud, indices);
+
+    if (single_cloud->empty()) {
+      continue;
+    }
+
+    if (cloud_msg->header.frame_id != projection_reference_frame_) {
+      auto tf_it = tf_b2s_eigen_map_.find(lidar_name);
+      if (tf_it == tf_b2s_eigen_map_.end()) {
+        RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *clock_, 2000,
+            "Missing cached TF for lidar [%s] (%s -> %s).",
+            lidar_name.c_str(), projection_reference_frame_.c_str(), cloud_msg->header.frame_id.c_str());
+        continue;
+      }
+      pcl::transformPointCloud(*single_cloud, *single_cloud, tf_it->second);
+    }
+
+    *merged_cloud += *single_cloud;
+
+    rclcpp::Time msg_stamp(cloud_msg->header.stamp);
+    if (!has_valid_cloud || msg_stamp > latest_stamp) {
+      latest_stamp = msg_stamp;
+      merged_header = cloud_msg->header;
+    }
+    has_valid_cloud = true;
+  }
+
+  if (!has_valid_cloud || merged_cloud->empty()) {
+    return false;
+  }
+
+  merged_header.frame_id = projection_reference_frame_;
+  merged_cloud->is_dense = true;
+  return true;
+}
+
+void ImageProjectionTool::cloudHandler(){
+
+  pc_valid_ = false;
+
+  if (!allEssentialTFReady()) {
+    return;
+  }
+
+  pcl::PointCloud<PointType>::Ptr merged_cloud;
+  std_msgs::msg::Header merged_header;
+  if (!mergeInputClouds(merged_cloud, merged_header)) {
+    return;
+  }
 
   resetParameters();
 
-  // Copy and remove NAN points
-  pcl::fromROSMsg(*laserCloudMsg, *_laser_cloud_in);
-  std::vector<int> indices;
-  _laser_cloud_in->is_dense = false;
-  pcl::removeNaNFromPointCloud(*_laser_cloud_in, *_laser_cloud_in, indices);
+  // Replace _laser_cloud_in with the merged multi-lidar cloud
+  _laser_cloud_in = merged_cloud;
+
+  sensor_msgs::msg::PointCloud2 merged_cloud_msg;
+  pcl::toROSMsg(*_laser_cloud_in, merged_cloud_msg);
+  merged_cloud_msg.header = merged_header;
+  pub_merged_cloud_->publish(merged_cloud_msg);
   
 
   //@if not stitch, save copy time
@@ -325,9 +606,9 @@ void ImageProjectionTool::cloudHandler(
     return;
   }
 
-  _seg_msg.header = laserCloudMsg->header;
-  _seg_msg.header.stamp = laserCloudMsg->header.stamp;
-  _seg_msg.header.frame_id = laserCloudMsg->header.frame_id;
+  _seg_msg.header = merged_header;
+  _seg_msg.header.stamp = merged_header.stamp;
+  _seg_msg.header.frame_id = merged_header.frame_id;
   
   if(fabs(yaw_correction_)>0){
     geometry_msgs::msg::TransformStamped trans_lidar2horizontal;
@@ -349,7 +630,7 @@ void ImageProjectionTool::projectPointCloud() {
   //cv image
   range_mat_removing_moving_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC3); 
   cv::Mat projected_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0,0,0));
-  cv::Mat projected_intensity_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0,0,0));
+  cv::Mat projected_intensity_image(_vertical_scans, _horizontal_scans, CV_32SC1, cv::Scalar(0));
   pcl::PointCloud<pcl::PointXYZI>::Ptr projected_intensity_cloud (new pcl::PointCloud<pcl::PointXYZI>);
   // range image projection
   const size_t cloudSize = _laser_cloud_in->points.size();
@@ -388,6 +669,11 @@ void ImageProjectionTool::projectPointCloud() {
       continue;
     }
 
+    // Keep only the closest point per pixel (z-buffer)
+    if (range >= _range_mat(rowIdn, viscolumnIdn)) {
+      continue;
+    }
+
     _range_mat(rowIdn, viscolumnIdn) = range;
     
     //@ generate projected_image
@@ -395,42 +681,20 @@ void ImageProjectionTool::projectPointCloud() {
     //@ to visualize the depth image more intuitively, we make line 0 to the last row (bottom row in projected in line 0)
 
     if (rowIdn >= 0 && rowIdn < _vertical_scans && viscolumnIdn >= 0 && viscolumnIdn < _horizontal_scans) {
-      float norm = (range) / range_span_;
-      norm = std::max(0.0f, std::min(1.0f, norm));
-
-      // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-      uint8_t b = 0, g = 0, r = 0;
-      if (norm < 0.25f) {
-        float f = norm / 0.25f;
-        b = 255;
-        g = static_cast<uint8_t>(f * 255.0f);
-        r = 0;
-      } else if (norm < 0.5f) {
-        float f = (norm - 0.25f) / 0.25f;
-        b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        g = 255;
-        r = 0;
-      } else if (norm < 0.75f) {
-        float f = (norm - 0.5f) / 0.25f;
-        b = 0;
-        g = 255;
-        r = static_cast<uint8_t>(f * 255.0f);
-      } else {
-        float f = (norm - 0.75f) / 0.25f;
-        b = 0;
-        g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-        r = 255;
-      }
+      const cv::Vec3b color = image_projection_utils::rangeToBGR(range, range_span_);
 
       int img_row = _vertical_scans - 1 - rowIdn;
-      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+      projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = color;
 
-      if(thisPoint.intensity > 0){
+      int class_id = static_cast<int>(std::lround(thisPoint.intensity));
+      if (class_id > 0) {
         PointType pt_idx;
         pt_idx.x = thisPoint.x; pt_idx.y = thisPoint.y; pt_idx.z = thisPoint.z;
         pt_idx.intensity = static_cast<float>(img_row) + static_cast<float>(viscolumnIdn) / 10000.0f;
-        projected_intensity_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+        projected_intensity_image.at<int>(img_row, viscolumnIdn) = class_id;
         projected_intensity_cloud->push_back(pt_idx);
+      } else {
+        projected_intensity_image.at<int>(img_row, viscolumnIdn) = 0;
       }
     }
 
@@ -442,7 +706,7 @@ void ImageProjectionTool::projectPointCloud() {
     _full_info_cloud->points[index].intensity = range;
   }
 
-  cliffSegmentation(projected_intensity_image, projected_intensity_cloud);
+  // cliffSegmentation(projected_intensity_image, projected_intensity_cloud);
 
   //@ queue projected image and point cloud
   if(projected_image_queue_.size()<projected_image_stack_size_){
@@ -608,34 +872,9 @@ void ImageProjectionTool::projectImageBySelection() {
             continue;
           }
 
-          float norm = (range - _minimum_detection_range) / range_span_;
-          norm = std::max(0.0f, std::min(1.0f, norm));
-
-          uint8_t b = 0, g = 0, r = 0;
-          if (norm < 0.25f) {
-            float f = norm / 0.25f;
-            b = 255;
-            g = static_cast<uint8_t>(f * 255.0f);
-            r = 0;
-          } else if (norm < 0.5f) {
-            float f = (norm - 0.25f) / 0.25f;
-            b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            g = 255;
-            r = 0;
-          } else if (norm < 0.75f) {
-            float f = (norm - 0.5f) / 0.25f;
-            b = 0;
-            g = 255;
-            r = static_cast<uint8_t>(f * 255.0f);
-          } else {
-            float f = (norm - 0.75f) / 0.25f;
-            b = 0;
-            g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            r = 255;
-          }
-
           int img_row = _vertical_scans - 1 - rowIdn;
-          projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+          projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+            image_projection_utils::rangeToBGR(range, range_span_, _minimum_detection_range);
         }
       }
     }
@@ -798,33 +1037,8 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
           }
 
           float perturbed_range = pt.intensity + sample_noise();
-          float norm = std::clamp(perturbed_range / range_span_, 0.0f, 1.0f);
-
-          // Continuous 4-segment BGR gradient: Blue -> Cyan -> Green -> Yellow -> Red
-          uint8_t b = 0, g = 0, r = 0;
-          if (norm < 0.25f) {
-            float f = norm / 0.25f;
-            b = 255;
-            g = static_cast<uint8_t>(f * 255.0f);
-            r = 0;
-          } else if (norm < 0.5f) {
-            float f = (norm - 0.25f) / 0.25f;
-            b = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            g = 255;
-            r = 0;
-          } else if (norm < 0.75f) {
-            float f = (norm - 0.5f) / 0.25f;
-            b = 0;
-            g = 255;
-            r = static_cast<uint8_t>(f * 255.0f);
-          } else {
-            float f = (norm - 0.75f) / 0.25f;
-            b = 0;
-            g = static_cast<uint8_t>((1.0f - f) * 255.0f);
-            r = 255;
-          }
-
-          perturbed_image.at<cv::Vec3b>(img_row, viscolumnIdn) = cv::Vec3b(b, g, r);
+          perturbed_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+            image_projection_utils::rangeToBGR(perturbed_range, range_span_);
         }
       }
       perturbed_image_queue.push_back(perturbed_image);
@@ -863,16 +1077,20 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
     //cv::imwrite(intensity_file_name, projected_intensity_stack_result_);
     //RCLCPP_INFO(this->get_logger(), "Saved intensity projected image: %s", intensity_file_name.c_str());
 
-    // Auto-generate polygon annotations for each stacked slice
-    std::vector<std::vector<cv::Point2f>> all_polygons;
+    // Auto-generate polygon annotations for each stacked slice and each class
+    std::vector<std::pair<std::string, std::vector<cv::Point2f>>> all_polygons;
     int num_slices = projected_intensity_stack_result_.rows / _vertical_scans;
 
-    int morph_shape = cv::MORPH_RECT;
-    if (auto_label_morph_kernel_shape_ == "ellipse") {
-      morph_shape = cv::MORPH_ELLIPSE;
-    } else if (auto_label_morph_kernel_shape_ == "cross") {
-      morph_shape = cv::MORPH_CROSS;
-    }
+    auto resolve_morph_shape = [](const std::string& shape_name) -> int {
+      if (shape_name == "ellipse") {
+        return cv::MORPH_ELLIPSE;
+      } else if (shape_name == "cross") {
+        return cv::MORPH_CROSS;
+      }
+      return cv::MORPH_RECT;
+    };
+
+    const int morph_shape = resolve_morph_shape(auto_label_morph_kernel_shape_);
     const bool apply_morph_close = (auto_label_morph_kernel_width_ > 1 || auto_label_morph_kernel_height_ > 1);
     const int pad_x = auto_label_morph_kernel_width_ / 2 + 1;
     const int pad_y = auto_label_morph_kernel_height_ / 2 + 1;
@@ -882,27 +1100,19 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
         morph_shape, cv::Size(auto_label_morph_kernel_width_, auto_label_morph_kernel_height_));
     }
 
-    for (int s = 0; s < num_slices; ++s) {
-      int y_offset = s * _vertical_scans;
-      cv::Mat slice_img = projected_intensity_stack_result_(cv::Rect(0, y_offset, _horizontal_scans, _vertical_scans));
+    const bool generate_boundaries =
+      auto_label_boundary_enabled_ &&
+      (auto_label_boundary_kernel_width_ > 1 || auto_label_boundary_kernel_height_ > 1);
+    cv::Mat boundary_kernel;
+    if (generate_boundaries) {
+      const int boundary_morph_shape = resolve_morph_shape(auto_label_boundary_kernel_shape_);
+      boundary_kernel = cv::getStructuringElement(
+        boundary_morph_shape, cv::Size(auto_label_boundary_kernel_width_, auto_label_boundary_kernel_height_));
+    }
 
-      cv::Mat gray, mask, closed;
-      cv::cvtColor(slice_img, gray, cv::COLOR_BGR2GRAY);
-      cv::threshold(gray, mask, 0, 255, cv::THRESH_BINARY);
-
-      if (apply_morph_close) {
-        cv::Mat padded, closed_padded;
-        // Pad before morphological closing so boundary pixels (e.g. y = _vertical_scans - 1) are not eroded
-        cv::copyMakeBorder(mask, padded, pad_y, pad_y, pad_x, pad_x, cv::BORDER_CONSTANT, cv::Scalar(0));
-        cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
-        closed = closed_padded(cv::Rect(pad_x, pad_y, mask.cols, mask.rows));
-        cv::bitwise_or(closed, mask, closed);
-      } else {
-        closed = mask;
-      }
-
+    auto extract_polygons = [&](const cv::Mat& binary_mask, const std::string& label, int y_offset) {
       std::vector<std::vector<cv::Point>> contours;
-      cv::findContours(closed, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+      cv::findContours(binary_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
 
       for (size_t c = 0; c < contours.size(); ++c) {
         if (contours[c].size() < 3 || cv::contourArea(contours[c]) < 2.0) {
@@ -919,10 +1129,76 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
         }
 
         std::vector<cv::Point2f> poly_global;
+        poly_global.reserve(poly.size());
         for (const auto& pt : poly) {
           poly_global.emplace_back(static_cast<float>(pt.x), static_cast<float>(pt.y + y_offset));
         }
-        all_polygons.push_back(poly_global);
+        all_polygons.emplace_back(label, std::move(poly_global));
+      }
+    };
+
+    for (int s = 0; s < num_slices; ++s) {
+      int y_offset = s * _vertical_scans;
+      cv::Mat slice_img = projected_intensity_stack_result_(cv::Rect(0, y_offset, _horizontal_scans, _vertical_scans));
+
+      std::set<int> class_ids;
+      for (int r = 0; r < slice_img.rows; ++r) {
+        const int* row_ptr = slice_img.ptr<int>(r);
+        for (int c = 0; c < slice_img.cols; ++c) {
+          if (row_ptr[c] > 0) {
+            class_ids.insert(row_ptr[c]);
+          }
+        }
+      }
+
+      std::map<int, cv::Mat> closed_masks;
+      cv::Mat claimed_mask = cv::Mat::zeros(slice_img.size(), CV_8UC1);
+      for (int class_id : class_ids) {
+        cv::Mat mask = (slice_img == class_id);
+        cv::Mat closed;
+
+        if (apply_morph_close) {
+          cv::Mat padded, closed_padded;
+          // Pad before morphological closing so boundary pixels (e.g. y = _vertical_scans - 1) are not eroded
+          cv::copyMakeBorder(mask, padded, pad_y, pad_y, pad_x, pad_x, cv::BORDER_CONSTANT, cv::Scalar(0));
+          cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
+          closed = closed_padded(cv::Rect(pad_x, pad_y, mask.cols, mask.rows));
+          // Prevent morphological closing from bleeding into other classes or already-claimed pixels
+          cv::Mat other_class_mask = (slice_img > 0) & (slice_img != class_id);
+          closed.setTo(0, other_class_mask);
+          closed.setTo(0, claimed_mask);
+          cv::bitwise_or(closed, mask, closed);
+        } else {
+          closed = mask;
+        }
+        cv::bitwise_or(claimed_mask, closed, claimed_mask);
+
+        extract_polygons(closed, "label_" + std::to_string(class_id), y_offset);
+        if (generate_boundaries) {
+          closed_masks.emplace(class_id, std::move(closed));
+        }
+      }
+
+      if (generate_boundaries && closed_masks.size() >= 2) {
+        std::map<int, cv::Mat> dilated_masks;
+        for (const auto& [class_id, closed_mask] : closed_masks) {
+          cv::Mat dilated;
+          cv::dilate(closed_mask, dilated, boundary_kernel, cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+          dilated_masks.emplace(class_id, std::move(dilated));
+        }
+
+        for (auto it_a = dilated_masks.begin(); it_a != dilated_masks.end(); ++it_a) {
+          for (auto it_b = std::next(it_a); it_b != dilated_masks.end(); ++it_b) {
+            cv::Mat boundary_mask;
+            cv::bitwise_and(it_a->second, it_b->second, boundary_mask);
+            if (cv::countNonZero(boundary_mask) == 0) {
+              continue;
+            }
+            const std::string boundary_label =
+              "boundary_" + std::to_string(it_a->first) + "_" + std::to_string(it_b->first);
+            extract_polygons(boundary_mask, boundary_label, y_offset);
+          }
+        }
       }
     }
 
@@ -934,15 +1210,17 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       json_file << "  \"flags\": {},\n";
       json_file << "  \"shapes\": [\n";
       for (size_t i = 0; i < all_polygons.size(); ++i) {
+        const std::string& label = all_polygons[i].first;
+        const auto& poly = all_polygons[i].second;
         json_file << "    {\n";
-        json_file << "      \"label\": \"stair\",\n";
+        json_file << "      \"label\": \"" << label << "\",\n";
         json_file << "      \"text\": \"\",\n";
         json_file << "      \"points\": [\n";
-        for (size_t j = 0; j < all_polygons[i].size(); ++j) {
+        for (size_t j = 0; j < poly.size(); ++j) {
           json_file << "        [\n";
-          json_file << "          " << all_polygons[i][j].x << ",\n";
-          json_file << "          " << all_polygons[i][j].y << "\n";
-          json_file << "        ]" << (j + 1 < all_polygons[i].size() ? "," : "") << "\n";
+          json_file << "          " << poly[j].x << ",\n";
+          json_file << "          " << poly[j].y << "\n";
+          json_file << "        ]" << (j + 1 < poly.size() ? "," : "") << "\n";
         }
         json_file << "      ],\n";
         json_file << "      \"group_id\": null,\n";
@@ -1014,6 +1292,10 @@ void ImageProjectionTool::cliffSegmentation(
       if (idx < 0) {
         continue;
       }
+      int class_id = projected_intensity_image.at<int>(r, c);
+      if (class_id <= 0) {
+        continue;
+      }
       const auto& p1 = projected_intensity_cloud->points[idx];
 
       for (int dr = -1; dr <= 1; ++dr) {
@@ -1034,14 +1316,17 @@ void ImageProjectionTool::cliffSegmentation(
           if (nidx < 0) {
             continue;
           }
+          if (projected_intensity_image.at<int>(nr, nc) != class_id) {
+            continue;
+          }
           const auto& p2 = projected_intensity_cloud->points[nidx];
 
           float dx = p1.x - p2.x;
           float dy = p1.y - p2.y;
           float dz = p1.z - p2.z;
           if (dx * dx + dy * dy + dz * dz > cliff_dist_thresh_sq) {
-            segmented_image.at<cv::Vec3b>(r, c) = cv::Vec3b(0, 0, 0);
-            segmented_image.at<cv::Vec3b>(nr, nc) = cv::Vec3b(0, 0, 0);
+            segmented_image.at<int>(r, c) = 0;
+            segmented_image.at<int>(nr, nc) = 0;
           }
         }
       }

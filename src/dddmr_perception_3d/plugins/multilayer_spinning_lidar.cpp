@@ -400,10 +400,6 @@ void MultiLayerSpinningLidar::updateDGraphInWindow(const geometry_msgs::msg::Tra
 
 void MultiLayerSpinningLidar::convertPclMsgToGbl(geometry_msgs::msg::TransformStamped* trans_gbl2b_out){
   std::unique_lock<std::recursive_mutex> lock(shared_data_->ground_kdtree_cb_mutex_);
-  if(pcl_msg_->points.size()<=5){
-    observation_clear_ = true;
-  }
-  observation_clear_ = false;
   if(trans_gbl2b_out != nullptr){
     *trans_gbl2b_out = trans_gbl2b_;
   }
@@ -414,6 +410,7 @@ void MultiLayerSpinningLidar::convertPclMsgToGbl(geometry_msgs::msg::TransformSt
   std::vector<int> indices;
   pcl_msg_gbl_->is_dense = false;
   pcl::removeNaNFromPointCloud(*pcl_msg_gbl_, *pcl_msg_gbl_, indices);
+  observation_clear_ = (pcl_msg_gbl_->points.size() <= 5);
 
 }
 

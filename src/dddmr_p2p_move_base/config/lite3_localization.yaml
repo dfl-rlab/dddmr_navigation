@@ -16,10 +16,15 @@ global_plan_manager:
 
 mcl_ip:
   ros__parameters:
+    lidars: ["dome_lidar"]
+    dome_lidar:
+      topic: "/dome_lidar/points"
+
     laser:
         odom_type: "wheel_odometry"         #wheel_odometry/laser_odometry
         odom_child_frame: "TORSO"
-        base_ground_frame: "TORSO"   # same point as base_footprint, parented to dome_lidar
+        projection_reference_frame: "TORSO" #single lidar will not take this value
+        base_ground_frame: "base_footprint"
         num_vertical_scans: 100
         num_horizontal_scans: 400
         vertical_angle_bottom: 0.0          # degrees

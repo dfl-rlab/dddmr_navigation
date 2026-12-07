@@ -48,7 +48,6 @@ FeatureAssociation::FeatureAssociation(std::string name, Channel<ProjectionOut> 
   odom_topic_alive_ = false;
   odom_tf_alive_ = false;
   odom_tf_detect_number_ = 0;
-  baselink_frame_ = "base_link";
   //@ this cloud is for localization, therefore, we need good QoS
   pubCornerPointsSharp = this->create_publisher<sensor_msgs::msg::PointCloud2>
       ("laser_cloud_sharp", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
@@ -209,11 +208,11 @@ void FeatureAssociation::odomHandler(const nav_msgs::msg::Odometry::SharedPtr od
       trans_o2b = tf2Buffer_->lookupTransform(
           odomIn->header.frame_id, odomIn->child_frame_id, tf2::TimePointZero);
       odom_tf_alive_ = true;
-      RCLCPP_INFO(this->get_logger(), "Detect %s to %s TF, MO will not broadcast from %s to %s.", odomIn->header.frame_id.c_str(), baselink_frame_.c_str(), odomIn->header.frame_id.c_str(), baselink_frame_.c_str());
+      RCLCPP_INFO(this->get_logger(), "Detect %s to %s TF, MO will not broadcast from %s to %s.", odomIn->header.frame_id.c_str(), odomIn->child_frame_id.c_str(), odomIn->header.frame_id.c_str(), odomIn->child_frame_id.c_str());
     }
     catch (tf2::TransformException& e)
     {
-      RCLCPP_DEBUG(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink_frame", odomIn->child_frame_id.c_str(), baselink_frame_.c_str());
+      RCLCPP_DEBUG(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink_frame", odomIn->child_frame_id.c_str(), odomIn->child_frame_id.c_str());
     }
     
   }
@@ -241,13 +240,13 @@ void FeatureAssociation::odomHandler(const nav_msgs::msg::Odometry::SharedPtr od
     {
       geometry_msgs::msg::TransformStamped trans_o2b;
       trans_o2b = tf2Buffer_->lookupTransform(
-          odomIn->child_frame_id, baselink_frame_, tf2::TimePointZero);
+          odomIn->header.frame_id, odomIn->child_frame_id, tf2::TimePointZero);
   
       odom_sanity_check_= true;
     }
     catch (tf2::TransformException& e)
     {
-      RCLCPP_ERROR(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink frame", odomIn->child_frame_id.c_str(), baselink_frame_.c_str());
+      RCLCPP_ERROR(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink frame", odomIn->header.frame_id.c_str(), odomIn->child_frame_id.c_str());
     }
   }
 
@@ -1518,7 +1517,7 @@ void FeatureAssociation::runFeatureAssociation() {
     //@ inital default value
     exteralOdometry.pose.pose.orientation.w = 1.0;
     exteralOdometry.header.frame_id = "odom";
-    exteralOdometry.child_frame_id = baselink_frame_;
+    exteralOdometry.child_frame_id = "odom_child";
 
     initialize_laser_odom_at_first_frame_ = true;
     return;

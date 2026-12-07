@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<dds xmlns="http://eprosima.com">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>same_machine</transport_id>
+        <type>SHM</type>
+        <!-- same machine use shm, 1024 x 128 x 16 bytes = 2,097,152 bytes before headers: fits in 4 MiB. -->
+        <maxMessageSize>4194304</maxMessageSize>
+        <!-- 64 MiB per participant, instead of the 512 KiB Fast DDS default. -->
+        <segment_size>67108864</segment_size>
+        <port_queue_capacity>1024</port_queue_capacity>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>remote_machine</transport_id>
+        <type>UDPv4</type>
+        <maxMessageSize>65500</maxMessageSize>
+        <!-- UDP buffers are requests: the OS may cap them. SHM does not use these. -->
+        <sendBufferSize>1048576</sendBufferSize>
+        <receiveBufferSize>1048576</receiveBufferSize>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="participants" is_default_profile="true">
+      <rtps>
+        <useBuiltinTransports>false</useBuiltinTransports>
+        <userTransports>
+          <transport_id>same_machine</transport_id>
+          <transport_id>remote_machine</transport_id>
+        </userTransports>
+      </rtps>
+    </participant>
+    <publisher profile_name="publishers" is_default_profile="true">
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+      <qos>
+        <!-- Preserve synchronous publication for control topics and services. -->
+        <publishMode><kind>SYNCHRONOUS</kind></publishMode>
+        <!-- Data-sharing delivery is separate from SHM transport; SHM stays enabled. -->
+        <data_sharing><kind>OFF</kind></data_sharing>
+      </qos>
+    </publisher>
+    <!-- Only the 3D LiDAR ROS topic publishes asynchronously.
+         If the point-cloud topic is renamed, update this fully qualified name.
+    -->
+    <publisher profile_name="/lslidar_point_cloud">
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+      <qos>
+        <publishMode><kind>ASYNCHRONOUS</kind></publishMode>
+        <data_sharing><kind>OFF</kind></data_sharing>
+      </qos>
+    </publisher>
+    <subscriber profile_name="subscribers" is_default_profile="true">
+      <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+      <qos><data_sharing><kind>OFF</kind></data_sharing></qos>
+    </subscriber>
+  </profiles>
+</dds>

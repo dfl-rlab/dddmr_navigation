@@ -15,8 +15,12 @@ mcl_3dl_test_node:
 mcl_ip:
   ros__parameters:
     use_sim_time: true
+    lidars: ["lslidar"]
+    lslidar:
+      topic: "/lslidar_point_cloud"
     laser:
         odom_type: "laser_odometry"         #wheel_odometry/laser_odometry 
+        odom_child_frame: "base_link"
         base_ground_frame: "base_link"
         num_vertical_scans: 16
         num_horizontal_scans: 1000
@@ -26,6 +30,7 @@ mcl_ip:
 
 
     imageProjection:
+        cloud_handler_frequency: 20.0
         segment_valid_point_num: 5
         segment_valid_line_num: 2
         segment_theta: 60.0                      # decrese this value may improve accuracy
@@ -85,11 +90,11 @@ mcl_3dl:
     map_frame: "map"
     ground_frame: "base_link"
     odom_frame: "odom"
-    num_particles: 120
-    draw_flat_feature_bin_size_x: 0.5
-    draw_flat_feature_bin_size_y: 0.5
-    draw_flat_feature_bin_size_z: 0.5
-    voxel_size_before_bin_sampling: 0.01 #smaller than 0.05 means no voxelization
+    num_particles: 200
+    draw_flat_feature_bin_size_x: 2.0
+    draw_flat_feature_bin_size_y: 2.0
+    draw_flat_feature_bin_size_z: 2.0
+    voxel_size_before_bin_sampling: 0.5 #smaller than 0.05 means no voxelization
 
     resample_var_x: 0.1
     resample_var_y: 0.1

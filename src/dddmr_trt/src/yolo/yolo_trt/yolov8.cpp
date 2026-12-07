@@ -188,17 +188,18 @@ std::vector<Object> YoloV8::postProcessSegmentation(std::vector<std::vector<floa
             float w = *bboxesPtr++;
             float h = *bboxesPtr;
 
-            float x0 = std::clamp((x - 0.5f * w) * m_ratio, 0.f, m_imgWidth);
-            float y0 = std::clamp((y - 0.5f * h) * m_ratio, 0.f, m_imgHeight);
-            float x1 = std::clamp((x + 0.5f * w) * m_ratio, 0.f, m_imgWidth);
-            float y1 = std::clamp((y + 0.5f * h) * m_ratio, 0.f, m_imgHeight);
+            int rx0 = std::clamp(static_cast<int>(std::floor((x - 0.5f * w) * m_ratio)), 0, static_cast<int>(m_imgWidth));
+            int ry0 = std::clamp(static_cast<int>(std::floor((y - 0.5f * h) * m_ratio)), 0, static_cast<int>(m_imgHeight));
+            int rx1 = std::clamp(static_cast<int>(std::ceil((x + 0.5f * w) * m_ratio)), 0, static_cast<int>(m_imgWidth));
+            int ry1 = std::clamp(static_cast<int>(std::ceil((y + 0.5f * h) * m_ratio)), 0, static_cast<int>(m_imgHeight));
+            int rw = std::max(0, rx1 - rx0);
+            int rh = std::max(0, ry1 - ry0);
+            if (rw == 0 || rh == 0) {
+                continue;
+            }
 
             int label = maxSPtr - scoresPtr;
-            cv::Rect_<float> bbox;
-            bbox.x = x0;
-            bbox.y = y0;
-            bbox.width = x1 - x0;
-            bbox.height = y1 - y0;
+            cv::Rect bbox(rx0, ry0, rw, rh);
 
             cv::Mat maskConf = cv::Mat(1, SEG_CHANNELS, CV_32F, maskConfsPtr);
 
@@ -369,17 +370,18 @@ std::vector<Object> YoloV8::postprocessDetect(std::vector<float> &featureVector)
             float w = *bboxesPtr++;
             float h = *bboxesPtr;
 
-            float x0 = std::clamp((x - 0.5f * w) * m_ratio, 0.f, m_imgWidth);
-            float y0 = std::clamp((y - 0.5f * h) * m_ratio, 0.f, m_imgHeight);
-            float x1 = std::clamp((x + 0.5f * w) * m_ratio, 0.f, m_imgWidth);
-            float y1 = std::clamp((y + 0.5f * h) * m_ratio, 0.f, m_imgHeight);
+            int rx0 = std::clamp(static_cast<int>(std::floor((x - 0.5f * w) * m_ratio)), 0, static_cast<int>(m_imgWidth));
+            int ry0 = std::clamp(static_cast<int>(std::floor((y - 0.5f * h) * m_ratio)), 0, static_cast<int>(m_imgHeight));
+            int rx1 = std::clamp(static_cast<int>(std::ceil((x + 0.5f * w) * m_ratio)), 0, static_cast<int>(m_imgWidth));
+            int ry1 = std::clamp(static_cast<int>(std::ceil((y + 0.5f * h) * m_ratio)), 0, static_cast<int>(m_imgHeight));
+            int rw = std::max(0, rx1 - rx0);
+            int rh = std::max(0, ry1 - ry0);
+            if (rw == 0 || rh == 0) {
+                continue;
+            }
 
             int label = maxSPtr - scoresPtr;
-            cv::Rect_<float> bbox;
-            bbox.x = x0;
-            bbox.y = y0;
-            bbox.width = x1 - x0;
-            bbox.height = y1 - y0;
+            cv::Rect bbox(rx0, ry0, rw, rh);
 
             bboxes.push_back(bbox);
             labels.push_back(label);

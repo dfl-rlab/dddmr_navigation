@@ -9,7 +9,7 @@ Panels:
         - /PoseArray1/Topic1
         - /InteractiveAnchorPointCloud1/Topic1
       Splitter Ratio: 0.5
-    Tree Height: 226
+    Tree Height: 210
   - Class: rviz_common/Selection
     Name: Selection
   - Class: rviz_common/Tool Properties
@@ -27,7 +27,7 @@ Panels:
     Experimental: false
     Name: Time
     SyncMode: 0
-    SyncSource: RecentCorner
+    SyncSource: Ground
   - Class: mapping_panel/MappingPanel
     Name: MappingPanel
   - Class: pose_graph_editor_panel/PoseGraphEditorPanel
@@ -37,10 +37,10 @@ Visualization Manager:
   Displays:
     - Class: rviz_default_plugins/Axes
       Enabled: true
-      Length: 2
+      Length: 1
       Name: Axes
-      Radius: 0.4000000059604645
-      Reference Frame: base_link
+      Radius: 0.20000000298023224
+      Reference Frame: base_footprint
       Value: true
     - Alpha: 1
       Autocompute Intensity Bounds: true
@@ -69,7 +69,6 @@ Visualization Manager:
       Topic:
         Depth: 5
         Durability Policy: Volatile
-        Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Best Effort
         Value: /airy_points
@@ -103,7 +102,6 @@ Visualization Manager:
       Topic:
         Depth: 1
         Durability Policy: Volatile
-        Filter size: 1
         History Policy: Keep Last
         Reliability Policy: Best Effort
         Value: /lego_loam_map
@@ -137,7 +135,6 @@ Visualization Manager:
       Topic:
         Depth: 2
         Durability Policy: Volatile
-        Filter size: 2
         History Policy: Keep Last
         Reliability Policy: Best Effort
         Value: /lego_loam_ground
@@ -171,7 +168,6 @@ Visualization Manager:
       Topic:
         Depth: 5
         Durability Policy: Volatile
-        Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Best Effort
         Value: /lego_loam_ground_edge
@@ -205,7 +201,6 @@ Visualization Manager:
       Topic:
         Depth: 5
         Durability Policy: Volatile
-        Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Best Effort
         Value: /selected_lm_cloud
@@ -241,7 +236,6 @@ Visualization Manager:
           Topic:
             Depth: 5
             Durability Policy: Volatile
-            Filter size: 10
             History Policy: Keep Last
             Reliability Policy: Best Effort
             Value: /recent_corner_cloud
@@ -275,7 +269,6 @@ Visualization Manager:
           Topic:
             Depth: 5
             Durability Policy: Volatile
-            Filter size: 10
             History Policy: Keep Last
             Reliability Policy: Best Effort
             Value: /recent_surf_cloud
@@ -309,7 +302,6 @@ Visualization Manager:
           Topic:
             Depth: 5
             Durability Policy: Volatile
-            Filter size: 10
             History Policy: Keep Last
             Reliability Policy: Best Effort
             Value: /optimized_corner_cloud
@@ -343,7 +335,6 @@ Visualization Manager:
           Topic:
             Depth: 5
             Durability Policy: Volatile
-            Filter size: 10
             History Policy: Keep Last
             Reliability Policy: Best Effort
             Value: /optimized_surf_cloud
@@ -351,7 +342,7 @@ Visualization Manager:
           Use rainbow: true
           Value: true
       Enabled: false
-      Name: Recent&OptiCloud
+      Name: "Recent&OptiCloud"
     - Alpha: 1
       Arrow Length: 0.30000001192092896
       Axes Length: 0.5
@@ -469,7 +460,6 @@ Visualization Manager:
       Topic:
         Depth: 5
         Durability Policy: Transient Local
-        Filter size: 2
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /interactive_pose_graph_editor/node_1_pointcloud
@@ -503,7 +493,6 @@ Visualization Manager:
       Topic:
         Depth: 5
         Durability Policy: Transient Local
-        Filter size: 2
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /interactive_pose_graph_editor/node_2_pointcloud
@@ -571,25 +560,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 18.49884033203125
+      Distance: 20.365110397338867
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 7.7027587890625
-        Y: 1.9543888568878174
-        Z: 1.6668380498886108
+        X: 4.912267208099365
+        Y: 1.7799859046936035
+        Z: -0.8726412057876587
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: -0.14520323276519775
+      Pitch: 0.4797965884208679
       Target Frame: map
       Value: Orbit (rviz_default_plugins)
-      Yaw: 5.228579998016357
+      Yaw: 2.5935614109039307
     Saved: ~
 Window Geometry:
   Displays:
@@ -603,7 +592,7 @@ Window Geometry:
     collapsed: false
   ProjectedImage:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd00000004000000000000021f000003ddfc020000000afb0000001200530065006c0065006300740069006f006e000000003b000000850000005c00fffffffb0000001e0054006f006f006c002000500072006f007000650072007400690065007302000001ed000001df00000185000000a3fb000000120056006900650077007300200054006f006f02000001df000002110000018500000122fb000000200054006f006f006c002000500072006f0070006500720074006900650073003203000002880000011d000002210000017afb000000100044006900730070006c006100790073010000003b0000011d000000c700fffffffb0000002000730065006c0065006300740069006f006e00200062007500660066006500720200000138000000aa0000023a00000294fb00000014005700690064006500530074006500720065006f02000000e6000000d2000003ee0000030bfb0000000c004b0069006e0065006300740200000186000001060000030c00000261fc0000015e000001e6000001e300fffffffa000000000100000002fb00000018004d0061007000700069006e006700500061006e0065006c0100000000ffffffff0000021600fffffffb000000280050006f00730065004700720061007000680045006400690074006f007200500061006e0065006c00000000000000021f0000021f00fffffffb0000001c00500072006f006a006500630074006500640049006d006100670065010000034a000000ce0000002800ffffff000000010000010f000003ddfc0200000003fb0000001e0054006f006f006c002000500072006f00700065007200740069006500730100000041000000780000000000000000fb0000000a00560069006500770073000000003b000003dd000000a000fffffffb0000001200530065006c0065006300740069006f006e010000025a000000b200000000000000000000000200000490000000a9fc0100000001fb0000000a00560069006500770073030000004e00000080000002e100000197000000030000073a00000037fc0100000002fb0000000800540069006d006501000000000000073a0000025300fffffffb0000000800540069006d0065010000000000000450000000000000000000000515000003dd00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000004000000000000021f000003ddfc020000000afb0000001200530065006c0065006300740069006f006e000000003b000000850000005c00fffffffb0000001e0054006f006f006c002000500072006f007000650072007400690065007302000001ed000001df00000185000000a3fb000000120056006900650077007300200054006f006f02000001df000002110000018500000122fb000000200054006f006f006c002000500072006f0070006500720074006900650073003203000002880000011d000002210000017afb000000100044006900730070006c006100790073010000003b0000010d000000c700fffffffb0000002000730065006c0065006300740069006f006e00200062007500660066006500720200000138000000aa0000023a00000294fb00000014005700690064006500530074006500720065006f02000000e6000000d2000003ee0000030bfb0000000c004b0069006e0065006300740200000186000001060000030c00000261fc0000014e000002010000020100fffffffa000000000100000002fb00000018004d0061007000700069006e006700500061006e0065006c0100000000ffffffff0000021600fffffffb000000280050006f00730065004700720061007000680045006400690074006f007200500061006e0065006c00000000000000021f0000021f00fffffffb0000001c00500072006f006a006500630074006500640049006d0061006700650100000355000000c30000001600ffffff000000010000010f000003ddfc0200000003fb0000001e0054006f006f006c002000500072006f00700065007200740069006500730100000041000000780000000000000000fb0000000a00560069006500770073000000003b000003dd000000a000fffffffb0000001200530065006c0065006300740069006f006e010000025a000000b200000000000000000000000200000490000000a9fc0100000001fb0000000a00560069006500770073030000004e00000080000002e100000197000000030000073a00000037fc0100000002fb0000000800540069006d006501000000000000073a0000025300fffffffb0000000800540069006d0065010000000000000450000000000000000000000515000003dd00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Selection:
     collapsed: false
   Time:
@@ -614,4 +603,4 @@ Window Geometry:
     collapsed: true
   Width: 1850
   X: 70
-  Y: 27
+  Y: 32

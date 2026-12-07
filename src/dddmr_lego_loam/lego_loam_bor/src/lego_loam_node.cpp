@@ -1,4 +1,4 @@
-#include "imageProjection.h"
+#include "multiImageProjection.h"
 #include "featureAssociation.h"
 #include "mapOptimization.h"
 #include "lego_loam_map_visualization.hpp"
@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
 
   Channel<ProjectionOut> projection_out_channel(true);
-  auto IP = std::make_shared<ImageProjection>("lego_loam_ip", projection_out_channel);
+  auto IP = std::make_shared<MultiImageProjection>("lego_loam_ip", projection_out_channel);
   Channel<AssociationOut> association_out_channel(false);
   auto FA = std::make_shared<FeatureAssociation>("lego_loam_fa", projection_out_channel, association_out_channel);
   auto MO = std::make_shared<MapOptimization>("lego_loam_mo", association_out_channel);
