@@ -38,7 +38,7 @@ lego_loam_ip:
         to_fa: false
         auto_label_boundary_enabled: true
         auto_label_boundary_kernel_width: 5
-        auto_label_boundary_kernel_height: 10
+        auto_label_boundary_kernel_height: 8
         auto_label_boundary_kernel_shape: "ellipse" # rect, ellipse, cross
 
         ground_fov_bottom: -0.2617994 # -15deg

@@ -246,7 +246,7 @@ void FeatureAssociation::odomHandler(const nav_msgs::msg::Odometry::SharedPtr od
     }
     catch (tf2::TransformException& e)
     {
-      RCLCPP_ERROR(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink frame", odomIn->child_frame_id.c_str(), odomIn->child_frame_id.c_str());
+      RCLCPP_ERROR(this->get_logger(), "Could not get %s to %s, check your odom topic and baselink frame", odomIn->header.frame_id.c_str(), odomIn->child_frame_id.c_str());
     }
   }
 

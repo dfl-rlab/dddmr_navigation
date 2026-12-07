@@ -22,12 +22,12 @@ lego_loam_ip:
         base_ground_frame: "base_footprint"
         num_vertical_scans: 100
         num_horizontal_scans: 400
-        vertical_angle_bottom: -90.0        # degrees
+        vertical_angle_bottom: 0.0        # degrees
         vertical_angle_top: 90.0            # degrees
         scan_period: 0.0                    # seconds
 
     imageProjection:
-        cloud_handler_frequency: 10.0
+        cloud_handler_frequency: 20.0
         segment_valid_point_num: 5
         segment_valid_line_num: 2
         segment_theta: 60.0                      # decrease this value may improve accuracy
@@ -67,7 +67,7 @@ lego_loam_mo:
     use_sim_time: true
     mapping:
         distance_between_key_frame: 0.5
-        angle_between_key_frame: 0.5
+        angle_between_key_frame: 0.2
 
         enable_loop_closure: true
 

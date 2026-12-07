@@ -792,20 +792,23 @@ void ImageProjection::zPitchRollFeatureRemoval() {
 #ifdef TRT_ENABLED
       // TRT object detection to remove things we dont want to use for SLAM, such as moving object
       if(is_trt_engine_exist_ && projected_image_queue_.size()==projected_image_stack_size_){
-        // it was generated as _range_mat(rowIdn, viscolumnIdn) = range;
-        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(_vertical_scans - i, j);
+        // it was generated as img_row = _vertical_scans - 1 - rowIdn
+        const int img_row = _vertical_scans - 1 - static_cast<int>(i);
+        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(img_row, j);
         if(pixel > 0){
           _label_mat(i, j) = -1;
           _ground_mat(i, j) = -1;
           _label_mat(i+1, j) = -1;
-          yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          if (pcl::isFinite(_full_cloud->points[lowerInd])) {
+            yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          }
           in_ground_fov = false;
         }
-        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(_vertical_scans - i, j);
+        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(img_row, j);
         if(i<2 || objects_excluding_pixel > 0){
           //exclude last line, because labeling is difficult to label first line
         }
-        else{
+        else if (pcl::isFinite(_full_cloud->points[lowerInd])){
           objects_excluding_cloud_->push_back(_full_cloud->points[lowerInd]);
         }
       }

@@ -669,6 +669,11 @@ void ImageProjectionTool::projectPointCloud() {
       continue;
     }
 
+    // Keep only the closest point per pixel (z-buffer)
+    if (range >= _range_mat(rowIdn, viscolumnIdn)) {
+      continue;
+    }
+
     _range_mat(rowIdn, viscolumnIdn) = range;
     
     //@ generate projected_image
@@ -688,6 +693,8 @@ void ImageProjectionTool::projectPointCloud() {
         pt_idx.intensity = static_cast<float>(img_row) + static_cast<float>(viscolumnIdn) / 10000.0f;
         projected_intensity_image.at<int>(img_row, viscolumnIdn) = class_id;
         projected_intensity_cloud->push_back(pt_idx);
+      } else {
+        projected_intensity_image.at<int>(img_row, viscolumnIdn) = 0;
       }
     }
 
@@ -699,7 +706,7 @@ void ImageProjectionTool::projectPointCloud() {
     _full_info_cloud->points[index].intensity = range;
   }
 
-  cliffSegmentation(projected_intensity_image, projected_intensity_cloud);
+  // cliffSegmentation(projected_intensity_image, projected_intensity_cloud);
 
   //@ queue projected image and point cloud
   if(projected_image_queue_.size()<projected_image_stack_size_){
@@ -1145,6 +1152,7 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
       }
 
       std::map<int, cv::Mat> closed_masks;
+      cv::Mat claimed_mask = cv::Mat::zeros(slice_img.size(), CV_8UC1);
       for (int class_id : class_ids) {
         cv::Mat mask = (slice_img == class_id);
         cv::Mat closed;
@@ -1155,10 +1163,15 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
           cv::copyMakeBorder(mask, padded, pad_y, pad_y, pad_x, pad_x, cv::BORDER_CONSTANT, cv::Scalar(0));
           cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
           closed = closed_padded(cv::Rect(pad_x, pad_y, mask.cols, mask.rows));
+          // Prevent morphological closing from bleeding into other classes or already-claimed pixels
+          cv::Mat other_class_mask = (slice_img > 0) & (slice_img != class_id);
+          closed.setTo(0, other_class_mask);
+          closed.setTo(0, claimed_mask);
           cv::bitwise_or(closed, mask, closed);
         } else {
           closed = mask;
         }
+        cv::bitwise_or(claimed_mask, closed, claimed_mask);
 
         extract_polygons(closed, "label_" + std::to_string(class_id), y_offset);
         if (generate_boundaries) {

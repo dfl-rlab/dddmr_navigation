@@ -246,6 +246,14 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
     RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.objects_excluding_labels: %ld", label);
   }
 
+  this->declare_parameter("imageProjection.deep_learning.segmentation_threshold", rclcpp::ParameterValue(0.4));
+  this->get_parameter("imageProjection.deep_learning.segmentation_threshold", segmentation_threshold_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.segmentation_threshold: %.2f", segmentation_threshold_);
+
+  this->declare_parameter("imageProjection.deep_learning.objects_excluding_close_kernel_size", rclcpp::ParameterValue(5));
+  this->get_parameter("imageProjection.deep_learning.objects_excluding_close_kernel_size", objects_excluding_close_kernel_size_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.objects_excluding_close_kernel_size: %d", objects_excluding_close_kernel_size_);
+
   
   std::string filename = "my_file.txt"; // Replace with your file name
 
@@ -258,6 +266,7 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
     YoloV8Config config;
     config.segH = 160;
     config.segW = 160;
+    config.segmentationThreshold = static_cast<float>(segmentation_threshold_);
     yolov8_ = std::make_shared<YoloV8>("", trt_model_path_, config);
   }
   else{
@@ -748,6 +757,11 @@ void MultiImageProjection::projectPointCloud() {
       continue;
     }
 
+    // Keep only the closest point per pixel (z-buffer)
+    if (range >= _range_mat(rowIdn, viscolumnIdn)) {
+      continue;
+    }
+
     _range_mat(rowIdn, viscolumnIdn) = range;
     
     //@ generate projected_image
@@ -799,7 +813,7 @@ void MultiImageProjection::projectPointCloud() {
     cv::Mat full_objects_excluding_obj_sized_mask = cv::Mat::zeros(inferenced_image.size(), CV_8UC1);
     for (const auto &object : objects) {
 
-      //@ label=0 is people, remove it
+      //@ moving obj and exclude objs
       if(std::find(moving_object_labels_.begin(), moving_object_labels_.end(), object.label) != moving_object_labels_.end()){
         cv::Mat roi_mask = full_moving_obj_sized_mask(object.rect);
         cv::bitwise_or(roi_mask, object.boxMask, roi_mask);
@@ -817,8 +831,23 @@ void MultiImageProjection::projectPointCloud() {
     int crop_height = inferenced_image.rows/projected_image_stack_size_;
     cv::Rect myROI(x_start, y_start, crop_width, crop_height);
     cv::Mat last_row_of_projected_image = inferenced_image(myROI);//@inferenced image is sizeof(projected_image_stack_size_ by 1)
-    range_mat_removing_moving_object_ = full_moving_obj_sized_mask(myROI);
-    range_mat_objects_excluding_object_ = full_objects_excluding_obj_sized_mask(myROI);
+    range_mat_removing_moving_object_ = full_moving_obj_sized_mask(myROI).clone();
+    range_mat_objects_excluding_object_ = full_objects_excluding_obj_sized_mask(myROI).clone();
+
+    // Seal thin inter-class seam gaps inside the union of excluded masks without dilating outward
+    if (objects_excluding_close_kernel_size_ > 1) {
+      const int k = objects_excluding_close_kernel_size_;
+      const int pad = k / 2 + 1;
+      cv::Mat close_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));
+      cv::Mat padded, closed_padded, closed;
+      cv::copyMakeBorder(
+          range_mat_objects_excluding_object_, padded, pad, pad, pad, pad,
+          cv::BORDER_CONSTANT, cv::Scalar(0));
+      cv::morphologyEx(padded, closed_padded, cv::MORPH_CLOSE, close_kernel);
+      closed = closed_padded(
+          cv::Rect(pad, pad, range_mat_objects_excluding_object_.cols, range_mat_objects_excluding_object_.rows));
+      cv::bitwise_or(closed, range_mat_objects_excluding_object_, range_mat_objects_excluding_object_);
+    }
     
   }
 #endif
@@ -1011,20 +1040,23 @@ void MultiImageProjection::zPitchRollFeatureRemoval() {
 #ifdef TRT_ENABLED
       // TRT object detection to remove things we dont want to use for SLAM, such as moving object
       if(is_trt_engine_exist_ && projected_image_queue_.size()==projected_image_stack_size_){
-        // it was generated as _range_mat(rowIdn, viscolumnIdn) = range;
-        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(_vertical_scans - i, j);
+        // it was generated as img_row = _vertical_scans - 1 - rowIdn
+        const int img_row = _vertical_scans - 1 - static_cast<int>(i);
+        uint8_t pixel = range_mat_removing_moving_object_.at<uint8_t>(img_row, j);
         if(pixel > 0){
           _label_mat(i, j) = -1;
           _ground_mat(i, j) = -1;
           _label_mat(i+1, j) = -1;
-          yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          if (pcl::isFinite(_full_cloud->points[lowerInd])) {
+            yolo_labelled_point_cloud_->push_back(_full_cloud->points[lowerInd]);
+          }
           in_ground_fov = false;
         }
-        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(_vertical_scans - i, j);
+        uint8_t objects_excluding_pixel = range_mat_objects_excluding_object_.at<uint8_t>(img_row, j);
         if(i<2 || objects_excluding_pixel > 0){
           //exclude last line, because labeling is difficult to label first line
         }
-        else{
+        else if (pcl::isFinite(_full_cloud->points[lowerInd])){
           objects_excluding_cloud_->push_back(_full_cloud->points[lowerInd]);
         }
       }
