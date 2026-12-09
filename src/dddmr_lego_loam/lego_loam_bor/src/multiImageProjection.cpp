@@ -781,6 +781,8 @@ void MultiImageProjection::projectPointCloud() {
     _full_info_cloud->points[index] = thisPoint;
     _full_info_cloud->points[index].intensity = range;
   }
+
+  fillEmptyRowsByInterpolation(projected_image);
   
   //@ queue projected image
   if(projected_image_queue_.size()<projected_image_stack_size_){
@@ -875,6 +877,59 @@ void MultiImageProjection::projectPointCloud() {
     last_save_depth_img_time_ = image_time;
   }
 
+}
+
+void MultiImageProjection::fillEmptyRowsByInterpolation(cv::Mat& projected_image) {
+  if (_vertical_scans <= 2 || _horizontal_scans <= 0) {
+    return;
+  }
+
+  // Identify rows that are completely empty in _range_mat
+  std::vector<bool> row_has_data(_vertical_scans, false);
+  for (int r = 0; r < _vertical_scans; ++r) {
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      if (_range_mat(r, c) < FLT_MAX) {
+        row_has_data[r] = true;
+        break;
+      }
+    }
+  }
+
+  // Linearly interpolate each completely empty row in range space from nearest
+  // non-empty rows below and above, then map to BGR with rangeToBGR()
+  for (int r = 0; r < _vertical_scans; ++r) {
+    if (row_has_data[r]) {
+      continue;
+    }
+
+    int r_below = r - 1;
+    while (r_below >= 0 && !row_has_data[r_below]) {
+      --r_below;
+    }
+
+    int r_above = r + 1;
+    while (r_above < _vertical_scans && !row_has_data[r_above]) {
+      ++r_above;
+    }
+
+    // Do not extrapolate outside the sensor's vertical FOV
+    if (r_below < 0 || r_above >= _vertical_scans) {
+      continue;
+    }
+
+    const float alpha = static_cast<float>(r - r_below) / static_cast<float>(r_above - r_below);
+    const int img_row = _vertical_scans - 1 - r;
+
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      const float d_below = _range_mat(r_below, c);
+      const float d_above = _range_mat(r_above, c);
+      if (d_below < FLT_MAX && d_above < FLT_MAX) {
+        const float interp_range = d_below + alpha * (d_above - d_below);
+        projected_image.at<cv::Vec3b>(img_row, c) =
+          image_projection_utils::rangeToBGR(interp_range);
+      }
+    }
+  }
 }
 
 void MultiImageProjection::findStartEndAngle() {

@@ -747,7 +747,9 @@ void ImageProjectionTool::projectPointCloud() {
   double image_time = _seg_msg.header.stamp.sec + _seg_msg.header.stamp.nanosec/1e9;
   
   
-  if(!to_fa_ && image_time - last_save_depth_img_time_ >= time_step_between_depth_image_){
+  if(!to_fa_ &&
+     static_cast<int>(projected_image_queue_.size()) >= projected_image_stack_size_ &&
+     image_time - last_save_depth_img_time_ >= time_step_between_depth_image_){
     std::string timestamp;
     std::stringstream ss;
     ss << _seg_msg.header.stamp.sec << "_" << std::setw(9) << std::setfill('0') << _seg_msg.header.stamp.nanosec;
@@ -895,6 +897,14 @@ void ImageProjectionTool::projectImageBySelection() {
 }
 
 void ImageProjectionTool::exportProjectedImages() {
+  if (static_cast<int>(projected_image_queue_.size()) < projected_image_stack_size_) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "Skipping export: stacked image has %zu/%d frames.",
+      projected_image_queue_.size(), projected_image_stack_size_);
+    return;
+  }
+
   std::stringstream ss;
   ss << _seg_msg.header.stamp.sec << "_" << std::setw(9) << std::setfill('0') << _seg_msg.header.stamp.nanosec;
   std::string timestamp = ss.str();
@@ -998,8 +1008,9 @@ void ImageProjectionTool::exportProjectedImages() {
 }
 
 void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
-  if (projected_intensity_image_queue_.empty() ||
-      (ptb_number != 0 && projected_pc_queue_.empty())) {
+  if (static_cast<int>(projected_image_queue_.size()) < projected_image_stack_size_ ||
+      static_cast<int>(projected_intensity_image_queue_.size()) < projected_image_stack_size_ ||
+      (ptb_number != 0 && static_cast<int>(projected_pc_queue_.size()) < projected_image_stack_size_)) {
     return;
   }
 

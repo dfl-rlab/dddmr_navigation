@@ -8,4 +8,4 @@ python3 batch_bag_lidar2depthimg.py
 python3 batch_bag_lidar2depthimg.py --workers 4
 
 # Optional: specify a custom YAML config path
-python3 batch_bag_lidar2depthimg.py --config /path/to/loam_bag_lidar2depthimg_config.yaml
+python3 batch_bag_lidar2depthimg.py --config ../config/loam_bag_lidar2depthimg_config.yaml --workers 10

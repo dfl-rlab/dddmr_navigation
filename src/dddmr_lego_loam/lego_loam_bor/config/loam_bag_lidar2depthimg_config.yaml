@@ -18,8 +18,8 @@ lego_loam_ip:
         odom_child_frame: "base_link"
         projection_reference_frame: "base_link" #single lidar auto assigned to sensor frame, only multi lidar need to set this
         base_ground_frame: "base_link"
-        num_vertical_scans: 100
-        num_horizontal_scans: 400
+        num_vertical_scans: 128
+        num_horizontal_scans: 640
         vertical_angle_bottom: 0.0          # degrees
         vertical_angle_top: 90.0            # degrees
         scan_period: 0.0                   # seconds

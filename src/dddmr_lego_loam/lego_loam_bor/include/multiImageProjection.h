@@ -72,6 +72,7 @@ class MultiImageProjection : public rclcpp::Node
     void findStartEndAngle();
     void resetParameters();
     void projectPointCloud();
+    void fillEmptyRowsByInterpolation(cv::Mat& projected_image);
     void zPitchRollFeatureRemoval();
     void cloudSegmentation();
     void labelComponents(int row, int col);
