@@ -27,12 +27,13 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include <boost/circular_buffer.hpp>
+#include <cstring>
 #include "multiImageProjection.h"
 
 using std::placeholders::_1;
 
 MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionOut>& output_channel)
-    : Node(name), pc_valid_(false), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false), has_new_cloud_(false)
+    : Node(name), pc_valid_(false), _output_channel(output_channel), first_frame_processed_(0), got_baselink2sensor_tf_(false), has_new_cloud_(false), use_ring_projection_(false)
 {
 
   //supress the no intensity found log
@@ -223,6 +224,10 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
   this->get_parameter("imageProjection.patch_first_ring_to_baselink", patch_first_ring_to_baselink_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.patch_first_ring_to_baselink: %d", patch_first_ring_to_baselink_);
 
+  declare_parameter("imageProjection.use_ring_projection", rclcpp::ParameterValue(false));
+  this->get_parameter("imageProjection.use_ring_projection", use_ring_projection_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.use_ring_projection: %d", use_ring_projection_);
+
   this->declare_parameter("imageProjection.deep_learning.trt_model_path", rclcpp::ParameterValue(""));
   this->get_parameter("imageProjection.deep_learning.trt_model_path", trt_model_path_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.trt_model_path: %s" , trt_model_path_.c_str());
@@ -275,6 +280,7 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
 #endif
 
   _laser_cloud_in.reset(new pcl::PointCloud<PointType>());
+  _laser_cloud_in_xyzir.reset(new pcl::PointCloud<PointXYZIR>());
   _full_cloud.reset(new pcl::PointCloud<PointType>());
   _full_info_cloud.reset(new pcl::PointCloud<PointType>());
 
@@ -326,6 +332,15 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
         cb);
   }
 
+  if (use_ring_projection_ && sub_laser_cloud_map_.size() != 1) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "imageProjection.use_ring_projection only supports a single lidar (%zu configured); "
+        "disabling ring projection and falling back to angle-based projection.",
+        sub_laser_cloud_map_.size());
+    use_ring_projection_ = false;
+  }
+
   declare_parameter("imageProjection.cloud_handler_frequency", rclcpp::ParameterValue(10.0));
   this->get_parameter("imageProjection.cloud_handler_frequency", cloud_handler_frequency_);
   if (cloud_handler_frequency_ <= 0.0) {
@@ -351,6 +366,7 @@ void MultiImageProjection::resetParameters() {
   nanPoint.z = std::numeric_limits<float>::quiet_NaN();
 
   _laser_cloud_in->clear();
+  _laser_cloud_in_xyzir->clear();
   _segmented_cloud->clear();
   _segmented_cloud_pure->clear();
   _outlier_cloud->clear();
@@ -636,6 +652,160 @@ bool MultiImageProjection::mergeInputClouds(
   return true;
 }
 
+bool MultiImageProjection::loadSingleLidarXYZIRCloud(
+    pcl::PointCloud<PointXYZIR>::Ptr& cloud_xyzir,
+    std_msgs::msg::Header& header){
+
+  if (sub_laser_cloud_map_.size() != 1) {
+    RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "loadSingleLidarXYZIRCloud only supports a single lidar (%zu configured).",
+        sub_laser_cloud_map_.size());
+    return false;
+  }
+
+  std::string lidar_name;
+  sensor_msgs::msg::PointCloud2::SharedPtr cloud_msg;
+  const sensor_msgs::msg::PointField* ring_field = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(laser_cloud_msg_map_mutex_);
+    if (!has_new_cloud_ || laser_cloud_msg_map_.size() != 1) {
+      return false;
+    }
+    const auto& entry = *laser_cloud_msg_map_.begin();
+    lidar_name = entry.first;
+    cloud_msg = entry.second;
+    if (!cloud_msg) {
+      return false;
+    }
+    for (const auto& field : cloud_msg->fields) {
+      if (field.name == "ring") {
+        ring_field = &field;
+        break;
+      }
+    }
+    if (!ring_field) {
+      // Leave has_new_cloud_ intact so cloudHandler can fall back to angle-based XYZI projection
+      RCLCPP_WARN_THROTTLE(
+          this->get_logger(), *clock_, 2000,
+          "Lidar [%s] PointCloud2 has no 'ring' field; falling back to angle-based projection.",
+          lidar_name.c_str());
+      return false;
+    }
+    has_new_cloud_ = false;
+  }
+
+  pcl::PointCloud<PointXYZIR>::Ptr raw_cloud(new pcl::PointCloud<PointXYZIR>());
+  if (ring_field->datatype == sensor_msgs::msg::PointField::UINT16) {
+    pcl::fromROSMsg(*cloud_msg, *raw_cloud);
+  } else {
+    pcl::PointCloud<PointType> tmp_xyzi;
+    pcl::fromROSMsg(*cloud_msg, tmp_xyzi);
+    const size_t num_points = tmp_xyzi.points.size();
+    raw_cloud->points.resize(num_points);
+    const uint32_t point_step = cloud_msg->point_step;
+    const uint32_t ring_offset = ring_field->offset;
+    for (size_t i = 0; i < num_points; ++i) {
+      PointXYZIR pt;
+      pt.x = tmp_xyzi.points[i].x;
+      pt.y = tmp_xyzi.points[i].y;
+      pt.z = tmp_xyzi.points[i].z;
+      pt.intensity = tmp_xyzi.points[i].intensity;
+      uint16_t ring_val = 0;
+      const size_t byte_pos = i * point_step + ring_offset;
+      if (byte_pos < cloud_msg->data.size()) {
+        const uint8_t* ptr = &cloud_msg->data[byte_pos];
+        switch (ring_field->datatype) {
+          case sensor_msgs::msg::PointField::UINT8:
+            ring_val = static_cast<uint16_t>(*ptr);
+            break;
+          case sensor_msgs::msg::PointField::INT8: {
+            int8_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            ring_val = (v >= 0) ? static_cast<uint16_t>(v) : 0;
+            break;
+          }
+          case sensor_msgs::msg::PointField::INT16: {
+            int16_t v = 0;
+            if (byte_pos + sizeof(v) <= cloud_msg->data.size()) {
+              std::memcpy(&v, ptr, sizeof(v));
+              ring_val = (v >= 0) ? static_cast<uint16_t>(v) : 0;
+            }
+            break;
+          }
+          case sensor_msgs::msg::PointField::UINT32: {
+            uint32_t v = 0;
+            if (byte_pos + sizeof(v) <= cloud_msg->data.size()) {
+              std::memcpy(&v, ptr, sizeof(v));
+              ring_val = static_cast<uint16_t>(v);
+            }
+            break;
+          }
+          case sensor_msgs::msg::PointField::INT32: {
+            int32_t v = 0;
+            if (byte_pos + sizeof(v) <= cloud_msg->data.size()) {
+              std::memcpy(&v, ptr, sizeof(v));
+              ring_val = (v >= 0) ? static_cast<uint16_t>(v) : 0;
+            }
+            break;
+          }
+          case sensor_msgs::msg::PointField::FLOAT32: {
+            float v = 0.0f;
+            if (byte_pos + sizeof(v) <= cloud_msg->data.size()) {
+              std::memcpy(&v, ptr, sizeof(v));
+              ring_val = (v >= 0.0f) ? static_cast<uint16_t>(std::lround(v)) : 0;
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      pt.ring = ring_val;
+      raw_cloud->points[i] = pt;
+    }
+    raw_cloud->width = static_cast<uint32_t>(num_points);
+    raw_cloud->height = 1;
+  }
+
+  cloud_xyzir.reset(new pcl::PointCloud<PointXYZIR>());
+  cloud_xyzir->points.reserve(raw_cloud->points.size());
+  for (const auto& pt : raw_cloud->points) {
+    if (pcl::isFinite(pt)) {
+      cloud_xyzir->points.push_back(pt);
+    }
+  }
+  cloud_xyzir->width = static_cast<uint32_t>(cloud_xyzir->points.size());
+  cloud_xyzir->height = 1;
+  cloud_xyzir->is_dense = true;
+
+  if (cloud_xyzir->empty()) {
+    return false;
+  }
+
+  if (cloud_msg->header.frame_id != projection_reference_frame_) {
+    auto tf_it = tf_b2s_eigen_map_.find(lidar_name);
+    if (tf_it == tf_b2s_eigen_map_.end()) {
+      RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *clock_, 2000,
+          "Missing cached TF for lidar [%s] (%s -> %s).",
+          lidar_name.c_str(), projection_reference_frame_.c_str(), cloud_msg->header.frame_id.c_str());
+      return false;
+    }
+    const Eigen::Affine3f tf_f = tf_it->second.cast<float>();
+    for (auto& pt : cloud_xyzir->points) {
+      Eigen::Vector3f p = tf_f * Eigen::Vector3f(pt.x, pt.y, pt.z);
+      pt.x = p.x();
+      pt.y = p.y();
+      pt.z = p.z();
+    }
+  }
+
+  header = cloud_msg->header;
+  header.frame_id = projection_reference_frame_;
+  return true;
+}
+
 void MultiImageProjection::cloudHandler(){
 
   pc_valid_ = false;
@@ -643,39 +813,84 @@ void MultiImageProjection::cloudHandler(){
   if(!allEssentialTFReady())
     return;
 
+  bool use_xyzir_for_frame = false;
   pcl::PointCloud<PointType>::Ptr merged_cloud;
+  pcl::PointCloud<PointXYZIR>::Ptr single_xyzir_cloud;
   std_msgs::msg::Header merged_header;
-  if(!mergeInputClouds(merged_cloud, merged_header))
-    return;
+
+  if (use_ring_projection_ && sub_laser_cloud_map_.size() == 1) {
+    if (loadSingleLidarXYZIRCloud(single_xyzir_cloud, merged_header)) {
+      use_xyzir_for_frame = true;
+    }
+  }
+
+  if (!use_xyzir_for_frame) {
+    if(!mergeInputClouds(merged_cloud, merged_header))
+      return;
+  }
 
   resetParameters();
 
-  // Replace _laser_cloud_in with the merged multi-lidar cloud
-  _laser_cloud_in = merged_cloud;
+  if (use_xyzir_for_frame) {
+    _laser_cloud_in_xyzir = single_xyzir_cloud;
 
-  sensor_msgs::msg::PointCloud2 merged_cloud_msg;
-  pcl::toROSMsg(*_laser_cloud_in, merged_cloud_msg);
-  merged_cloud_msg.header = merged_header;
-  pub_merged_cloud_->publish(merged_cloud_msg);
-  
+    //@if not stitch, save copy time
+    if (stitcher_num_ > 1) {
+      if (pcl_stitcher_xyzir_.size() < static_cast<size_t>(stitcher_num_)) {
+        pcl_stitcher_xyzir_.push_back(*_laser_cloud_in_xyzir);
+      } else {
+        pcl_stitcher_xyzir_.pop_front();
+        pcl_stitcher_xyzir_.push_back(*_laser_cloud_in_xyzir);
+      }
+      pcl::PointCloud<PointXYZIR>::Ptr pcl_stitched_xyzir(new pcl::PointCloud<PointXYZIR>());
+      for (const auto& si : pcl_stitcher_xyzir_) {
+        *pcl_stitched_xyzir += si;
+      }
+      *_laser_cloud_in_xyzir = *pcl_stitched_xyzir;
+    }
 
-  //@if not stitch, save copy time
-  pcl::PointCloud<PointType>::Ptr pcl_stitched_msg (new pcl::PointCloud<PointType>);
-  if(stitcher_num_<=1){
-  }
-  else{
-    if(pcl_stitcher_.size()<stitcher_num_){
-      pcl_stitcher_.push_back(*_laser_cloud_in);
+    _laser_cloud_in->points.resize(_laser_cloud_in_xyzir->points.size());
+    for (size_t i = 0; i < _laser_cloud_in_xyzir->points.size(); ++i) {
+      _laser_cloud_in->points[i].x = _laser_cloud_in_xyzir->points[i].x;
+      _laser_cloud_in->points[i].y = _laser_cloud_in_xyzir->points[i].y;
+      _laser_cloud_in->points[i].z = _laser_cloud_in_xyzir->points[i].z;
+      _laser_cloud_in->points[i].intensity = _laser_cloud_in_xyzir->points[i].intensity;
+    }
+    _laser_cloud_in->width = static_cast<uint32_t>(_laser_cloud_in->points.size());
+    _laser_cloud_in->height = 1;
+    _laser_cloud_in->is_dense = true;
+
+    sensor_msgs::msg::PointCloud2 merged_cloud_msg;
+    pcl::toROSMsg(*_laser_cloud_in, merged_cloud_msg);
+    merged_cloud_msg.header = merged_header;
+    pub_merged_cloud_->publish(merged_cloud_msg);
+  } else {
+    // Replace _laser_cloud_in with the merged multi-lidar cloud
+    _laser_cloud_in = merged_cloud;
+
+    sensor_msgs::msg::PointCloud2 merged_cloud_msg;
+    pcl::toROSMsg(*_laser_cloud_in, merged_cloud_msg);
+    merged_cloud_msg.header = merged_header;
+    pub_merged_cloud_->publish(merged_cloud_msg);
+
+    //@if not stitch, save copy time
+    pcl::PointCloud<PointType>::Ptr pcl_stitched_msg (new pcl::PointCloud<PointType>);
+    if(stitcher_num_<=1){
     }
     else{
-      pcl_stitcher_.pop_front();
-      pcl_stitcher_.push_back(*_laser_cloud_in);
+      if(pcl_stitcher_.size()<stitcher_num_){
+        pcl_stitcher_.push_back(*_laser_cloud_in);
+      }
+      else{
+        pcl_stitcher_.pop_front();
+        pcl_stitcher_.push_back(*_laser_cloud_in);
+      }
+      
+      for(auto si=pcl_stitcher_.begin(); si!=pcl_stitcher_.end();si++){
+        *pcl_stitched_msg += (*si);
+      }
+      *_laser_cloud_in = *pcl_stitched_msg;
     }
-    
-    for(auto si=pcl_stitcher_.begin(); si!=pcl_stitcher_.end();si++){
-      *pcl_stitched_msg += (*si);
-    }
-    *_laser_cloud_in = *pcl_stitched_msg;
   }
 
   pc_valid_ = true;
@@ -697,12 +912,25 @@ void MultiImageProjection::cloudHandler(){
     trans_lidar2horizontal.transform.rotation.z = q.z(); trans_lidar2horizontal.transform.rotation.w = q.w();
     Eigen::Affine3d trans_lidar2horizontal_af3 = tf2::transformToEigen(trans_lidar2horizontal);
     pcl::transformPointCloud(*_laser_cloud_in, *_laser_cloud_in, trans_lidar2horizontal_af3);
+    if (use_xyzir_for_frame) {
+      const Eigen::Affine3f tf_f = trans_lidar2horizontal_af3.cast<float>();
+      for (auto& pt : _laser_cloud_in_xyzir->points) {
+        Eigen::Vector3f p = tf_f * Eigen::Vector3f(pt.x, pt.y, pt.z);
+        pt.x = p.x();
+        pt.y = p.y();
+        pt.z = p.z();
+      }
+    }
   }
 
 
   findStartEndAngle();
   // Range image projection
-  projectPointCloud();
+  if (use_xyzir_for_frame) {
+    projectPointCloudWithRing();
+  } else {
+    projectPointCloud();
+  }
   // Mark ground points
   zPitchRollFeatureRemoval();
   // Point cloud segmentation
@@ -718,7 +946,6 @@ void MultiImageProjection::projectPointCloud() {
   range_mat_removing_moving_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC1); 
   range_mat_objects_excluding_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC1);
   cv::Mat projected_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0,0,0));
-  cv::Mat projected_stack_result;
 
   // range image projection
   const size_t cloudSize = _laser_cloud_in->points.size();
@@ -783,7 +1010,85 @@ void MultiImageProjection::projectPointCloud() {
   }
 
   fillEmptyRowsByInterpolation(projected_image);
-  
+  processProjectedImage(projected_image);
+}
+
+void MultiImageProjection::projectPointCloudWithRing() {
+
+  if (sub_laser_cloud_map_.size() != 1) {
+    RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *clock_, 2000,
+        "projectPointCloudWithRing only supports a single lidar (%zu configured); falling back to projectPointCloud.",
+        sub_laser_cloud_map_.size());
+    projectPointCloud();
+    return;
+  }
+
+  // cv image
+  range_mat_removing_moving_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC1);
+  range_mat_objects_excluding_object_ = cv::Mat::zeros(_vertical_scans, _horizontal_scans, CV_8UC1);
+  cv::Mat projected_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0, 0, 0));
+
+  const size_t cloudSize = _laser_cloud_in_xyzir->points.size();
+
+  for (size_t i = 0; i < cloudSize; ++i) {
+    const PointXYZIR& rawPoint = _laser_cloud_in_xyzir->points[i];
+
+    float range = std::sqrt(rawPoint.x * rawPoint.x +
+                            rawPoint.y * rawPoint.y +
+                            rawPoint.z * rawPoint.z);
+
+    if (range < _minimum_detection_range || range > _maximum_detection_range) {
+      continue;
+    }
+
+    int rowIdn = static_cast<int>(rawPoint.ring);
+    if (rowIdn < 0 || rowIdn >= _vertical_scans) {
+      continue;
+    }
+
+    float horizonAngle = std::atan2(rawPoint.y, rawPoint.x);
+
+    int viscolumnIdn = -std::round(horizonAngle / _ang_resolution_X) + _horizontal_scans * 0.5;
+    if (viscolumnIdn >= _horizontal_scans) {
+      viscolumnIdn = viscolumnIdn - _horizontal_scans;
+    }
+    if (viscolumnIdn < 0 || viscolumnIdn >= _horizontal_scans) {
+      continue;
+    }
+
+    // Keep only the closest point per pixel (z-buffer)
+    if (range >= _range_mat(rowIdn, viscolumnIdn)) {
+      continue;
+    }
+
+    _range_mat(rowIdn, viscolumnIdn) = range;
+
+    int img_row = _vertical_scans - 1 - rowIdn;
+    projected_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
+      image_projection_utils::rangeToBGR(range);
+
+    PointType thisPoint;
+    thisPoint.x = rawPoint.x;
+    thisPoint.y = rawPoint.y;
+    thisPoint.z = rawPoint.z;
+    thisPoint.intensity = static_cast<float>(rowIdn) + static_cast<float>(viscolumnIdn) / 10000.0f;
+
+    size_t index = viscolumnIdn + rowIdn * _horizontal_scans;
+    _full_cloud->points[index] = thisPoint;
+    // the corresponding range of a point is saved as "intensity"
+    _full_info_cloud->points[index] = thisPoint;
+    _full_info_cloud->points[index].intensity = range;
+  }
+
+  fillEmptyRowsByInterpolation(projected_image);
+  processProjectedImage(projected_image);
+}
+
+void MultiImageProjection::processProjectedImage(cv::Mat& projected_image) {
+
+  cv::Mat projected_stack_result;
+
   //@ queue projected image
   if(projected_image_queue_.size()<projected_image_stack_size_){
     projected_image_queue_.push_back(projected_image);
@@ -927,6 +1232,31 @@ void MultiImageProjection::fillEmptyRowsByInterpolation(cv::Mat& projected_image
         const float interp_range = d_below + alpha * (d_above - d_below);
         projected_image.at<cv::Vec3b>(img_row, c) =
           image_projection_utils::rangeToBGR(interp_range);
+      }
+    }
+  }
+
+  // Also fill partial single-row vertical dropouts (e.g., Hesai JT128 odd-ring
+  // close-range blind zone) when immediate vertical neighbors belong to a
+  // continuous surface.
+  for (int r = 1; r < _vertical_scans - 1; ++r) {
+    if (!row_has_data[r]) {
+      continue;
+    }
+    const int img_row = _vertical_scans - 1 - r;
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      if (_range_mat(r, c) < FLT_MAX) {
+        continue;
+      }
+      const float d_below = _range_mat(r - 1, c);
+      const float d_above = _range_mat(r + 1, c);
+      if (d_below < FLT_MAX && d_above < FLT_MAX) {
+        const float max_diff = std::max(0.5f, 0.1f * std::min(d_below, d_above));
+        if (std::fabs(d_above - d_below) <= max_diff) {
+          const float interp_range = 0.5f * (d_below + d_above);
+          projected_image.at<cv::Vec3b>(img_row, c) =
+            image_projection_utils::rangeToBGR(interp_range);
+        }
       }
     }
   }

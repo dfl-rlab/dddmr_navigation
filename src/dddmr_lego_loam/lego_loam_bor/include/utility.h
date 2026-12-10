@@ -39,6 +39,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <cstdint>
 #include <limits>
 #include <iomanip>
 #include <array>
@@ -112,6 +113,25 @@ inline void OdometryToTransform(const nav_msgs::msg::Odometry& odometry,
   transform[4] = odometry.pose.pose.position.y;
   transform[5] = odometry.pose.pose.position.z;
 }
+
+/*
+    * A point cloud type with ring channel (x, y, z, intensity, ring)
+    */
+struct PointXYZIR
+{
+    PCL_ADD_POINT4D;
+    PCL_ADD_INTENSITY;
+    std::uint16_t ring;
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+} EIGEN_ALIGN16;
+
+POINT_CLOUD_REGISTER_POINT_STRUCT (PointXYZIR,
+                                   (float, x, x)
+                                   (float, y, y)
+                                   (float, z, z)
+                                   (float, intensity, intensity)
+                                   (std::uint16_t, ring, ring)
+)
 
 /*
     * A point cloud type that has 6D pose info ([x,y,z,roll,pitch,yaw] intensity is time stamp)

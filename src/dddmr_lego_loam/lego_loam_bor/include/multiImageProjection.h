@@ -69,9 +69,12 @@ class MultiImageProjection : public rclcpp::Node
     std::shared_ptr<tf2_ros::Buffer> tf2Buffer_;  ///< @brief Used for transforming point clouds
 
     bool mergeInputClouds(pcl::PointCloud<PointType>::Ptr& merged_cloud, std_msgs::msg::Header& merged_header);
+    bool loadSingleLidarXYZIRCloud(pcl::PointCloud<PointXYZIR>::Ptr& cloud_xyzir, std_msgs::msg::Header& header);
     void findStartEndAngle();
     void resetParameters();
     void projectPointCloud();
+    void projectPointCloudWithRing();
+    void processProjectedImage(cv::Mat& projected_image);
     void fillEmptyRowsByInterpolation(cv::Mat& projected_image);
     void zPitchRollFeatureRemoval();
     void cloudSegmentation();
@@ -81,6 +84,7 @@ class MultiImageProjection : public rclcpp::Node
     void getNoPitchPoint(PointType& pt_in, PointType& pt_out);
     
     pcl::PointCloud<PointType>::Ptr _laser_cloud_in;
+    pcl::PointCloud<PointXYZIR>::Ptr _laser_cloud_in_xyzir;
 
     pcl::PointCloud<PointType>::Ptr _full_cloud;
     pcl::PointCloud<PointType>::Ptr _full_info_cloud;
@@ -158,7 +162,9 @@ class MultiImageProjection : public rclcpp::Node
     geometry_msgs::msg::TransformStamped trans_m2ci_;
     
     //@ list of pointcloud sticher for non-repetitive scan lidar
-    std::list<pcl::PointCloud<PointType>> pcl_stitcher_;    
+    std::list<pcl::PointCloud<PointType>> pcl_stitcher_;
+    std::list<pcl::PointCloud<PointXYZIR>> pcl_stitcher_xyzir_;
+    bool use_ring_projection_;    
     std::shared_ptr<tf2_ros::StaticTransformBroadcaster> tf_static_broadcaster_;
     
     double last_save_depth_img_time_;

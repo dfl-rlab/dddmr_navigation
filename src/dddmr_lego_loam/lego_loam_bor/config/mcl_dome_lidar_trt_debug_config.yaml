@@ -17,8 +17,9 @@ mcl_ip:
         scan_period: 0.0                     # seconds
 
     imageProjection:
-        cloud_handler_frequency: 10.0
+        cloud_handler_frequency: 20.0
         to_fa: true                          # must be true to run TensorRT inference and forward to mcl_fa
+        use_ring_projection: true            # single-lidar only: project XYZIR point clouds using ring channel
         segment_valid_point_num: 5
         segment_valid_line_num: 2
         segment_theta: 60.0
