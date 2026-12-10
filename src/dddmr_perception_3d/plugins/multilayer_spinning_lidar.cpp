@@ -403,6 +403,7 @@ void MultiLayerSpinningLidar::convertPclMsgToGbl(geometry_msgs::msg::TransformSt
   if(trans_gbl2b_out != nullptr){
     *trans_gbl2b_out = trans_gbl2b_;
   }
+  sensor_current_observation_.reset(new pcl::PointCloud<pcl::PointXYZI>);
   pcl_msg_gbl_.reset(new pcl::PointCloud<pcl::PointXYZ>);
   Eigen::Affine3d trans_gbl2b_af3 = tf2::transformToEigen(trans_gbl2b_);
   pcl::transformPointCloud(*pcl_msg_, *pcl_msg_gbl_, trans_gbl2b_af3);
@@ -633,7 +634,6 @@ void MultiLayerSpinningLidar::selfClear(){
   }
   visualization_msgs::msg::MarkerArray markerArray;
   pc_current_window_.reset(new pcl::PointCloud<pcl::PointXYZI>);
-  sensor_current_observation_.reset(new pcl::PointCloud<pcl::PointXYZI>);
 
 
   size_t cleared_cnt = 0;
@@ -1054,7 +1054,9 @@ bool MultiLayerSpinningLidar::isCurrent(){
 
 pcl::PointCloud<pcl::PointXYZI>::Ptr MultiLayerSpinningLidar::getObservation(){
   std::unique_lock<std::recursive_mutex> lock(shared_data_->ground_kdtree_cb_mutex_);
-  pcl::copyPointCloud(*pcl_msg_, *sensor_current_observation_);
+  geometry_msgs::msg::TransformStamped trans_gbl2b_local;
+  convertPclMsgToGbl(&trans_gbl2b_local);
+  pcl::copyPointCloud(*pcl_msg_gbl_, *sensor_current_observation_);
   return sensor_current_observation_;
 }
 
