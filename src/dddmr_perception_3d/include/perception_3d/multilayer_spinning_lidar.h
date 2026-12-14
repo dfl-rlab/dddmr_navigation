@@ -123,7 +123,17 @@ class MultiLayerSpinningLidar: public Sensor{
     void cbMap(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     
     /*In observation area testing*/
-    bool isinLidarObservation(pcl::PointXYZ& pc);
+    bool withinMarkingRange(const Eigen::Vector3d& centroid, const Eigen::Vector3d& sensor_origin) const;
+    pcl::PointXYZ markingFovPoint(const pcl::PointXYZI& centroid) const;
+    bool isinLidarObservation(const pcl::PointXYZ& pc) const;
+    bool isinLidarObservation(const pcl::PointXYZ& pc,
+                              const geometry_msgs::msg::TransformStamped& sensor_in_map) const;
+    void publishFovMarkers(const Eigen::Isometry3d& base_in_map,
+                           const geometry_msgs::msg::TransformStamped& sensor_in_map,
+                           bool sparse_observation);
+
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_marking_fov_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_clearing_fov_;
     
     /*Get pc on the line equation of two points*/
     void getCastingPointCloud(pcl::PointXYZ& cluster_center, pcl::PointCloud<pcl::PointXYZI>& pc_for_check);
@@ -136,7 +146,8 @@ class MultiLayerSpinningLidar: public Sensor{
     
     void updateDGraphInWindow(const geometry_msgs::msg::TransformStamped& trans_gbl2b_local);
 
-    void convertPclMsgToGbl(geometry_msgs::msg::TransformStamped* trans_gbl2b_out = nullptr);
+    void convertPclMsgToGbl(geometry_msgs::msg::TransformStamped* trans_gbl2b_out = nullptr,
+                            Eigen::Vector3d* sensor_origin_out = nullptr);
 
     void transformToPlaneEquation(
       const geometry_msgs::msg::TransformStamped& transform,
@@ -166,6 +177,7 @@ class MultiLayerSpinningLidar: public Sensor{
     double resolution_, height_resolution_;
     double marking_height_;
     double marking_minimum_height_;
+    double marking_max_range_;
     double perception_window_size_; 
     double segmentation_ignore_ratio_;
     bool pub_gbl_marking_for_visualization_;
