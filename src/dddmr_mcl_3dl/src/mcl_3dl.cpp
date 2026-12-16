@@ -27,6 +27,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cmath>
 #include <mcl_3dl.h>
 
 using std::placeholders::_1;
@@ -200,18 +201,20 @@ void MCL3dlNode::cbOdom(const nav_msgs::msg::Odometry::SharedPtr msg){
   tf2::Quaternion q_odom(odom_.rot_.x_, odom_.rot_.y_, odom_.rot_.z_, odom_.rot_.w_);
   tf2::Quaternion q_odom_prev_(odom_prev_.rot_.x_, odom_prev_.rot_.y_, odom_prev_.rot_.z_, odom_prev_.rot_.w_);
 
-  double roll_odom, pitch_odom, yaw_odom;
-  tf2::Matrix3x3(q_odom).getRPY(roll_odom, pitch_odom, yaw_odom);
-
-  double roll_odom_prev, pitch_odom_prev, yaw_odom_prev;
-  tf2::Matrix3x3(q_odom_prev_).getRPY(roll_odom_prev, pitch_odom_prev, yaw_odom_prev);
-
-  double droll = roll_odom - roll_odom_prev;
-  double dpitch = pitch_odom - pitch_odom_prev;
-  double dyaw = yaw_odom - yaw_odom_prev;
+  // Measure the shortest rotation since the last MCL update, without Euler singularities.
+  q_odom.normalize();
+  q_odom_prev_.normalize();
+  tf2::Quaternion q_delta = q_odom_prev_.inverse() * q_odom;
+  q_delta.normalize();
+  // q and -q represent the same orientation; abs(w) keeps the angle in [0, pi].
+  const double rotation_angle = 2.0 * std::atan2(
+      std::sqrt(q_delta.x() * q_delta.x() +
+                q_delta.y() * q_delta.y() +
+                q_delta.z() * q_delta.z()),
+      std::abs(q_delta.w()));
   rclcpp::Time msg_time(msg->header.stamp);
 
-  if(!first_tf_ || sqrt(dx*dx + dy*dy + dz*dz)>params_->update_min_d_ || sqrt(droll*droll + dpitch*dpitch + dyaw*dyaw)>params_->update_min_a_ ){
+  if(!first_tf_ || sqrt(dx*dx + dy*dy + dz*dz)>params_->update_min_d_ || rotation_angle>params_->update_min_a_ ){
     if(pcl_segmentations_.empty()){
       return;
     }
