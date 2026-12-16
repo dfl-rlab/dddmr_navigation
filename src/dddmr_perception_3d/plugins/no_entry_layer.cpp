@@ -263,6 +263,7 @@ void NoEntryLayer::selfMark(){
   }
   
   if(need_reinflate){
+    current_lethal_->clear();
     for(auto it=no_entry_zones_.begin(); it!=no_entry_zones_.end(); it++){
       
       if(!(*it).second.is_enabled_)
