@@ -87,25 +87,35 @@ void DDSimpleTrajectoryGeneratorTheory::onInitialize(){
   node_->get_parameter(name_ + ".deceleration_ratio", limits_->deceleration_ratio);
   RCLCPP_INFO(node_->get_logger().get_child(name_), "deceleration_ratio: %.2f", limits_->deceleration_ratio);
 
-  if(limits_->min_vel_x<0)
-    RCLCPP_FATAL(node_->get_logger().get_child(name_), "The min velocity of the robot should be positive!");
+  if (limits_->min_vel_x > limits_->max_vel_x) {
+    RCLCPP_FATAL(
+      node_->get_logger().get_child(name_),
+      "min_vel_x (%.2f) should not be greater than max_vel_x (%.2f)!",
+      limits_->min_vel_x, limits_->max_vel_x);
+  }
 
   /*Motor constraint*/
-  node_->declare_parameter(name_ + ".use_motor_constraint", rclcpp::ParameterValue(false));
-  node_->get_parameter(name_ + ".use_motor_constraint", limits_->use_motor_constraint);
-  RCLCPP_INFO(node_->get_logger().get_child(name_), "use_motor_constraint: %d", limits_->use_motor_constraint);
+  limits_->max_motor_shaft_rpm = 3000.0;
+  limits_->wheel_diameter = 0.15;
+  limits_->gear_ratio = 30.0;
 
-  node_->declare_parameter(name_ + ".max_motor_shaft_rpm", rclcpp::ParameterValue(3000.0));
-  node_->get_parameter(name_ + ".max_motor_shaft_rpm", limits_->max_motor_shaft_rpm);
-  RCLCPP_INFO(node_->get_logger().get_child(name_), "max_motor_shaft_rpm: %.2f", limits_->max_motor_shaft_rpm);
+  node_->declare_parameter(name_ + ".use_motor_constraint.enabled", rclcpp::ParameterValue(false));
+  node_->get_parameter(name_ + ".use_motor_constraint.enabled", limits_->use_motor_constraint);
+  RCLCPP_INFO(node_->get_logger().get_child(name_), "use_motor_constraint.enabled: %d", limits_->use_motor_constraint);
 
-  node_->declare_parameter(name_ + ".wheel_diameter", rclcpp::ParameterValue(0.15));
-  node_->get_parameter(name_ + ".wheel_diameter", limits_->wheel_diameter);
-  RCLCPP_INFO(node_->get_logger().get_child(name_), "wheel_diameter: %.2f", limits_->wheel_diameter);
+  if (limits_->use_motor_constraint) {
+    node_->declare_parameter(name_ + ".use_motor_constraint.max_motor_shaft_rpm", rclcpp::ParameterValue(3000.0));
+    node_->get_parameter(name_ + ".use_motor_constraint.max_motor_shaft_rpm", limits_->max_motor_shaft_rpm);
+    RCLCPP_INFO(node_->get_logger().get_child(name_), "use_motor_constraint.max_motor_shaft_rpm: %.2f", limits_->max_motor_shaft_rpm);
 
-  node_->declare_parameter(name_ + ".gear_ratio", rclcpp::ParameterValue(30.0));
-  node_->get_parameter(name_ + ".gear_ratio", limits_->gear_ratio);
-  RCLCPP_INFO(node_->get_logger().get_child(name_), "gear_ratio: %.2f", limits_->gear_ratio);
+    node_->declare_parameter(name_ + ".use_motor_constraint.wheel_diameter", rclcpp::ParameterValue(0.15));
+    node_->get_parameter(name_ + ".use_motor_constraint.wheel_diameter", limits_->wheel_diameter);
+    RCLCPP_INFO(node_->get_logger().get_child(name_), "use_motor_constraint.wheel_diameter: %.2f", limits_->wheel_diameter);
+
+    node_->declare_parameter(name_ + ".use_motor_constraint.gear_ratio", rclcpp::ParameterValue(30.0));
+    node_->get_parameter(name_ + ".use_motor_constraint.gear_ratio", limits_->gear_ratio);
+    RCLCPP_INFO(node_->get_logger().get_child(name_), "use_motor_constraint.gear_ratio: %.2f", limits_->gear_ratio);
+  }
 
   node_->declare_parameter(name_ + ".robot_radius", rclcpp::ParameterValue(0.25));
   node_->get_parameter(name_ + ".robot_radius", limits_->robot_radius);
@@ -260,33 +270,66 @@ void DDSimpleTrajectoryGeneratorTheory::initialise(){
 
     // with dwa do not accelerate beyond the first step, we only sample within velocities we reach in sim_period
     double sim_period = 1.0/params_->controller_frequency;
-    
-    // allow max speed to be changed by speed zone/perception features
-    if(shared_data_->current_allowed_max_linear_speed_>0.0){
-      max_vel_x = std::min(max_vel_x, shared_data_->current_allowed_max_linear_speed_);
-    }
-    max_vel[0] = std::min(max_vel_x, shared_data_->robot_state_.twist.twist.linear.x + acc_lim[0] * sim_period);
-    //@when using high frequency, the first step will be diluted to a small speed, therefore, use the min_vel
-    if(max_vel[0]<min_vel_x){
-      max_vel[0] = min_vel_x;
-    }
-    max_vel[2] = std::min(max_vel_th, shared_data_->robot_state_.twist.twist.angular.z + acc_lim[2] * sim_period);
-    //@when using high frequency, the first step will be diluted to a small speed, therefore, use the min_vel
-    if(max_vel[2]<min_vel_th){
-      max_vel[2] = min_vel_th;
+    const bool is_backward_only = (max_vel_x <= 0.0 && min_vel_x < 0.0);
+    const double current_vx = shared_data_->robot_state_.twist.twist.linear.x;
+
+    if (is_backward_only) {
+      // Backward-only motion: min_vel_x <= v <= max_vel_x <= 0
+      if (shared_data_->current_allowed_max_linear_speed_ > 0.0) {
+        double neg_allowed = -shared_data_->current_allowed_max_linear_speed_;
+        min_vel_x = std::max(min_vel_x, neg_allowed);
+        if (max_vel_x < min_vel_x) {
+          max_vel_x = min_vel_x;
+        }
+      }
+      // Treat forward residual velocity as 0.0 so backward sampling always starts cleanly in reverse
+      double backward_v_curr = std::min(0.0, current_vx);
+      min_vel[0] = std::max(min_vel_x, backward_v_curr - acc_lim[0] * sim_period);
+      if (min_vel[0] > max_vel_x) {
+        min_vel[0] = max_vel_x;
+      }
+      max_vel[0] = std::min(max_vel_x, backward_v_curr / limits_->deceleration_ratio);
+      if (max_vel[0] < min_vel[0]) {
+        double decel_v = backward_v_curr / limits_->deceleration_ratio;
+        min_vel[0] = decel_v;
+        max_vel[0] = decel_v;
+      }
+    } else {
+      // Forward (or bidirectional) motion
+      // allow max speed to be changed by speed zone/perception features
+      if (shared_data_->current_allowed_max_linear_speed_ > 0.0) {
+        max_vel_x = std::min(max_vel_x, shared_data_->current_allowed_max_linear_speed_);
+        if (min_vel_x < 0.0) {
+          min_vel_x = std::max(min_vel_x, -shared_data_->current_allowed_max_linear_speed_);
+        }
+      }
+      max_vel[0] = std::min(max_vel_x, current_vx + acc_lim[0] * sim_period);
+      //@when using high frequency, the first step will be diluted to a small speed, therefore, use the min_vel
+      if (max_vel[0] < min_vel_x) {
+        max_vel[0] = min_vel_x;
+      }
+      if (min_vel_x < 0.0) {
+        min_vel[0] = std::max(min_vel_x, current_vx - acc_lim[0] * sim_period);
+      } else {
+        min_vel[0] = std::max(min_vel_x, current_vx / limits_->deceleration_ratio);
+      }
+
+      // because the speed zone might introduce huge deceleration than robot kinematic
+      // which will cause max_vel[0]<min_vel[0]
+      // the min admissible will be shared_data_->robot_state_.twist.twist.linear.x/limits_->deceleration_ratio
+      // because the robot will never decelerate enough to meet shared_data_->current_allowed_max_linear_speed_
+      if (max_vel[0] < min_vel[0]) {
+        min_vel[0] = current_vx / limits_->deceleration_ratio;
+        max_vel[0] = current_vx / limits_->deceleration_ratio;
+      }
     }
 
-    min_vel[0] = std::max(min_vel_x, shared_data_->robot_state_.twist.twist.linear.x/limits_->deceleration_ratio);
-    min_vel[2] = std::max(min_vel_th, shared_data_->robot_state_.twist.twist.angular.z - acc_lim[2] * sim_period);
-    
-    // because the speed zone might introduce huge deceleration than robot kinematic
-    // which will cause max_vel[0]<min_vel[0]
-    // the min admissible will be shared_data_->robot_state_.twist.twist.linear.x/limits_->deceleration_ratio
-    // because the robot will never decelerate enough to meet shared_data_->current_allowed_max_linear_speed_
-    if(max_vel[0]<min_vel[0]){
-      min_vel[0] = shared_data_->robot_state_.twist.twist.linear.x/limits_->deceleration_ratio;
-      max_vel[0] = shared_data_->robot_state_.twist.twist.linear.x/limits_->deceleration_ratio;
+    max_vel[2] = std::min(max_vel_th, shared_data_->robot_state_.twist.twist.angular.z + acc_lim[2] * sim_period);
+    //@when using high frequency, the first step will be diluted to a small speed, therefore, use the min_vel
+    if (max_vel[2] < min_vel_th) {
+      max_vel[2] = min_vel_th;
     }
+    min_vel[2] = std::max(min_vel_th, shared_data_->robot_state_.twist.twist.angular.z - acc_lim[2] * sim_period);
 
     Eigen::Vector3f vel_samp = Eigen::Vector3f::Zero();
     trajectory_generators::VelocityIterator x_it(min_vel[0], max_vel[0], params_->linear_x_sample);
@@ -353,13 +396,24 @@ bool DDSimpleTrajectoryGeneratorTheory::generateTrajectory(
 
   // make sure that the robot would at least be moving with one of
   // the required minimum velocities for translation and rotation (if set)
-  if ((limits_->min_vel_x >= 0 && vmag + eps < limits_->min_vel_x) &&
-      (limits_->min_vel_theta >= 0 && fabs(sample_target_vel[2]) + eps < limits_->min_vel_theta)) {
-    return false;
-  }
-  // make sure we do not exceed max diagonal (x+y) translational velocity (if set)
-  if (limits_->max_vel_x >=0 && vmag - eps > limits_->max_vel_x) {
-    return false;
+  const bool is_backward_only = (limits_->max_vel_x <= 0.0 && limits_->min_vel_x < 0.0);
+  if (is_backward_only) {
+    if ((vmag + eps < fabs(limits_->max_vel_x)) &&
+        (limits_->min_vel_theta >= 0 && fabs(sample_target_vel[2]) + eps < limits_->min_vel_theta)) {
+      return false;
+    }
+    if (vmag - eps > fabs(limits_->min_vel_x)) {
+      return false;
+    }
+  } else {
+    if ((limits_->min_vel_x >= 0 && vmag + eps < limits_->min_vel_x) &&
+        (limits_->min_vel_theta >= 0 && fabs(sample_target_vel[2]) + eps < limits_->min_vel_theta)) {
+      return false;
+    }
+    // make sure we do not exceed max diagonal (x+y) translational velocity (if set)
+    if (limits_->max_vel_x >= 0 && vmag - eps > limits_->max_vel_x) {
+      return false;
+    }
   }
 
   int num_steps;

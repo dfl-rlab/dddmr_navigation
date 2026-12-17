@@ -122,7 +122,11 @@ trajectory_generators:
       acc_lim_y: 2.0
       acc_lim_theta: 3.0
       deceleration_ratio: 2.0
-      use_motor_constraint: False
+      use_motor_constraint:
+        enabled: false
+        max_motor_shaft_rpm: 3000.0
+        wheel_diameter: 0.16
+        gear_ratio: 1.0
       
       controller_frequency: 10.0
       sim_time: 2.0

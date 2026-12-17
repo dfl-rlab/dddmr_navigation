@@ -8,11 +8,13 @@ p2p_move_base:
     controller_patience: 10.0
     no_plan_retry_num: 10
     waiting_patience: 10.0
-    main_trajectory_generator: "differential_drive_simple" #the generator should be one of the plugins in trajectory_generators
+    main_trajectory_generator: "dd_simple_sim2" #fallback if main_trajectory_generators is empty
+    main_trajectory_generators: ["dd_simple_sim2", "dd_simple_sim5", "dd_simple_backward"]
+    heading_trajectory_generator: "differential_drive_rotate_shortest_angle"
 global_plan_manager:
   ros__parameters:
     global_planner_action_name: "get_plan"
-    global_plan_query_frequency: 1.0
+    global_plan_query_frequency: 3.0
 
 mcl_ip:
   ros__parameters:
@@ -42,7 +44,7 @@ mcl_ip:
         patch_first_ring_to_baselink: false
         ground_slope_tolerance: 0.3
         deep_learning:
-          trt_model_path: "/root/dddmr_navigation/src/dddmr_lego_loam/lego_loam_bor/engine/yolo11n_dddmr.trt"                       # provide trt engine for yolo
+          trt_model_path: "/root/ws_escort/src/dddmr_navigation/src/dddmr_lego_loam/lego_loam_bor/engine/yolo11n_dddmr.trt"                       # provide trt engine for yolo
           projected_image_stack_size: 4            # Stack this number of image for yolo11n to inference as time elapsed yolo (only work when TRT is loaded)
           moving_object_labels: [0] #people
           objects_excluding_labels: [1] #stair
@@ -166,6 +168,14 @@ local_planner:
     xy_goal_tolerance: 0.3
     yaw_goal_tolerance: 0.5
     controller_frequency: 10.0
+    arbiter:
+      type: "three_mode_rejection"
+      short_pair_name: "dd_simple_sim2"
+      long_pair_name: "dd_simple_sim5"
+      backward_pair_name: "dd_simple_backward"
+      short_rejection_threshold: 0.5
+      long_rejection_threshold: 0.5
+      backward_rejection_threshold: 0.5
 
     cuboid:
       flb: [0.42, 0.36, 0.0] #front left buttom
@@ -188,7 +198,7 @@ recovery_behaviors:
 
 trajectory_generators:
   ros__parameters:
-    plugins: ["differential_drive_simple", "differential_drive_rotate_inplace", "differential_drive_rotate_shortest_angle"]
+    plugins: ["dd_simple_sim2", "dd_simple_sim5", "dd_simple_backward", "differential_drive_rotate_inplace", "differential_drive_rotate_shortest_angle"]
     differential_drive_rotate_shortest_angle:
       plugin: "trajectory_generators::DDRotateInplaceTheory"
       controller_frequency: 10.0
@@ -217,57 +227,167 @@ trajectory_generators:
         blt: [-0.35, 0.36, 0.6]
         brt: [-0.35, -0.36, 0.6]
 
-    differential_drive_simple:
+    # Pair 1: Short sim_time (open space)
+    dd_simple_sim2:
       plugin: "trajectory_generators::DDSimpleTrajectoryGeneratorTheory"
-      max_vel_x: 1.6
-      min_vel_x: 0.5 #0.1 This value should not be negative, because we want to customize backward behavior
+      max_vel_x: 1.5
+      min_vel_x: 0.5
       max_vel_theta: 0.8
       min_vel_theta: 0.5
       acc_lim_x: 2.0
       acc_lim_theta: 3.0
       deceleration_ratio: 2.0
-      max_motor_shaft_rpm: 3000.0
-      wheel_diameter: 0.16
-      gear_ratio: 1.0
+      use_motor_constraint:
+        enabled: false
+        max_motor_shaft_rpm: 3000.0
+        wheel_diameter: 0.16
+        gear_ratio: 1.0
       robot_radius: 0.25
-
       controller_frequency: 10.0
       sim_time: 1.5
       linear_x_sample: 5.0
       angular_z_sample: 10.0
       sim_granularity: 0.05
       angular_sim_granularity: 0.025
-
       cuboid:
-        flb: [0.42, 0.36, 0.0] #front left buttom
+        flb: [0.42, 0.36, 0.0]
         frb: [0.42, -0.36, 0.0]
-        flt: [0.42, 0.36, 0.6] #front left top
+        flt: [0.42, 0.36, 0.6]
         frt: [0.42, -0.36, 0.6]
-        blb: [-0.35, 0.36, 0.0] #back left buttom
+        blb: [-0.35, 0.36, 0.0]
+        brb: [-0.35, -0.36, 0.0]
+        blt: [-0.35, 0.36, 0.6]
+        brt: [-0.35, -0.36, 0.6]
+
+    # Pair 2: Long sim_time (obstacle at long distance)
+    dd_simple_sim5:
+      plugin: "trajectory_generators::DDSimpleTrajectoryGeneratorTheory"
+      max_vel_x: 1.5
+      min_vel_x: 0.5
+      max_vel_theta: 0.8
+      min_vel_theta: 0.5
+      acc_lim_x: 2.0
+      acc_lim_theta: 3.0
+      deceleration_ratio: 2.0
+      use_motor_constraint:
+        enabled: false
+        max_motor_shaft_rpm: 3000.0
+        wheel_diameter: 0.16
+        gear_ratio: 1.0
+      robot_radius: 0.25
+      controller_frequency: 10.0
+      sim_time: 4.0
+      linear_x_sample: 5.0
+      angular_z_sample: 10.0
+      sim_granularity: 0.05
+      angular_sim_granularity: 0.025
+      cuboid:
+        flb: [0.42, 0.36, 0.0]
+        frb: [0.42, -0.36, 0.0]
+        flt: [0.42, 0.36, 0.6]
+        frt: [0.42, -0.36, 0.6]
+        blb: [-0.35, 0.36, 0.0]
+        brb: [-0.35, -0.36, 0.0]
+        blt: [-0.35, 0.36, 0.6]
+        brt: [-0.35, -0.36, 0.6]
+
+    # Pair 3: Backward-only motion (sudden front obstacle)
+    dd_simple_backward:
+      plugin: "trajectory_generators::DDSimpleTrajectoryGeneratorTheory"
+      max_vel_x: -0.2
+      min_vel_x: -0.6
+      max_vel_theta: 0.8
+      min_vel_theta: 0.5
+      acc_lim_x: 3.0
+      acc_lim_theta: 3.0
+      deceleration_ratio: 2.0
+      use_motor_constraint:
+        enabled: false
+        max_motor_shaft_rpm: 3000.0
+        wheel_diameter: 0.16
+        gear_ratio: 1.0
+      robot_radius: 0.25
+      controller_frequency: 10.0
+      sim_time: 2.0
+      linear_x_sample: 5.0
+      angular_z_sample: 10.0
+      sim_granularity: 0.05
+      angular_sim_granularity: 0.025
+      cuboid:
+        flb: [0.42, 0.36, 0.0]
+        frb: [0.42, -0.36, 0.0]
+        flt: [0.42, 0.36, 0.6]
+        frt: [0.42, -0.36, 0.6]
+        blb: [-0.35, 0.36, 0.0]
         brb: [-0.35, -0.36, 0.0]
         blt: [-0.35, 0.36, 0.6]
         brt: [-0.35, -0.36, 0.6]
 
 mpc_critics:
   ros__parameters:
-    plugins: ["collision", "stick_path", "pure_pursuit", "toward_global_plan", "collision_rotate", "collision_rotate_shortest", "prefer_rotate_shortest"]
-    collision:
+    plugins: [
+      "collision_sim2", "stick_path_sim2", "pure_pursuit_sim2", "toward_global_plan_sim2",
+      "collision_sim5", "stick_path_sim5", "pure_pursuit_sim5", "toward_global_plan_sim5",
+      "collision_backward", "stick_path_backward", "pure_pursuit_backward", "toward_global_plan_backward",
+      "collision_rotate", "collision_rotate_shortest", "prefer_rotate_shortest"
+    ]
+    # Critics paired with dd_simple_sim2
+    collision_sim2:
       plugin: "mpc_critics::CollisionModel"
-      trajectory_generator: differential_drive_simple
+      trajectory_generator: dd_simple_sim2
       weight: 1.0
-    stick_path:
+    stick_path_sim2:
       plugin: "mpc_critics::StickPathModel"
-      trajectory_generator: differential_drive_simple
-      weight: 0.0
-    pure_pursuit:
+      trajectory_generator: dd_simple_sim2
+      weight: 0.5
+    pure_pursuit_sim2:
       plugin: "mpc_critics::PurePursuitModel"
-      trajectory_generator: differential_drive_simple
+      trajectory_generator: dd_simple_sim2
       translation_weight: 1.0
       orientation_weight: 0.01
-    toward_global_plan:
+    toward_global_plan_sim2:
       plugin: "mpc_critics::TowardGlobalPlanModel"
-      trajectory_generator: differential_drive_simple
+      trajectory_generator: dd_simple_sim2
       weight: 1.0
+
+    # Critics paired with dd_simple_sim5
+    collision_sim5:
+      plugin: "mpc_critics::CollisionModel"
+      trajectory_generator: dd_simple_sim5
+      weight: 1.0
+    stick_path_sim5:
+      plugin: "mpc_critics::StickPathModel"
+      trajectory_generator: dd_simple_sim5
+      weight: 0.0
+    pure_pursuit_sim5:
+      plugin: "mpc_critics::PurePursuitModel"
+      trajectory_generator: dd_simple_sim5
+      translation_weight: 1.0
+      orientation_weight: 0.01
+    toward_global_plan_sim5:
+      plugin: "mpc_critics::TowardGlobalPlanModel"
+      trajectory_generator: dd_simple_sim5
+      weight: 0.5
+
+    # Critics paired with dd_simple_backward
+    collision_backward:
+      plugin: "mpc_critics::CollisionModel"
+      trajectory_generator: dd_simple_backward
+      weight: 1.0
+    stick_path_backward:
+      plugin: "mpc_critics::StickPathModel"
+      trajectory_generator: dd_simple_backward
+      weight: 0.0
+    pure_pursuit_backward:
+      plugin: "mpc_critics::PurePursuitModel"
+      trajectory_generator: dd_simple_backward
+      translation_weight: 1.0
+      orientation_weight: 0.01
+    toward_global_plan_backward:
+      plugin: "mpc_critics::TowardGlobalPlanModel"
+      trajectory_generator: dd_simple_backward
+      weight: 1.0
+
     collision_rotate:
       plugin: "mpc_critics::CollisionModel"
       trajectory_generator: differential_drive_rotate_inplace
@@ -314,8 +434,8 @@ perception_3d_local:
       resolution: 0.1
       height_resolution: 0.1
       marking_height: 2.0
-      marking_minimum_height: 0.1
-      perception_window_size: 2.0 #the window for marking/clearing in meter, we dont casting to maximum range of the sensor even it is gbl map
+      marking_minimum_height: 0.3
+      perception_window_size: 5.0 #the window for marking/clearing in meter, we dont casting to maximum range of the sensor even it is gbl map
       segmentation_ignore_ratio: 0.5 #f a segmentation match static pc with this ratio, we ignore it. ex: a wall
       expected_sensor_time: 1.0
 
@@ -364,7 +484,7 @@ perception_3d_global:
       xy_resolution: 0.1
       height_resolution: 0.1
       marking_height: 2.0
-      marking_minimum_height: 0.1
+      marking_minimum_height: 0.3
       perception_window_size: 5.0 #the window for marking/clearing in meter, we dont casting to maximum range of the sensor even it is gbl map
       segmentation_ignore_ratio: 1.1 #f a segmentation match static pc with this ratio, we ignore it. ex: a wall
       expected_sensor_time: 1.0

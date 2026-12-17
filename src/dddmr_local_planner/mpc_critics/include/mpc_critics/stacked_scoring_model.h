@@ -57,6 +57,7 @@ class StackedScoringModel{
     std::shared_ptr<mpc_critics::ModelSharedData> getSharedDataPtr(){return shared_data_;}
 
     void scoreTrajectory(std::string traj_gen_name, base_trajectory::Trajectory& one_traj);
+    bool hasCritics(const std::string& traj_gen_name) const;
     
     // Provide a typedef to ease future code maintenance
     typedef std::recursive_mutex model_mutex_t;

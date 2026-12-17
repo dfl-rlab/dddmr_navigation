@@ -95,9 +95,11 @@ trajectory_generators:
       acc_lim_x: 1.0
       acc_lim_theta: 3.0
       deceleration_ratio: 2.0
-      max_motor_shaft_rpm: 3000.0
-      wheel_diameter: 0.16
-      gear_ratio: 1.0
+      use_motor_constraint:
+        enabled: false
+        max_motor_shaft_rpm: 3000.0
+        wheel_diameter: 0.16
+        gear_ratio: 1.0
       robot_radius: 0.25
       
       controller_frequency: 20.0

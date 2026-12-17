@@ -29,8 +29,12 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-
+#include <map>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
 #include <perception_3d/perception_3d_ros.h>
 #include <trajectory_generators/trajectory_generators_ros.h>
 #include <mpc_critics/mpc_critics_ros.h>
@@ -39,6 +43,12 @@
 
 namespace local_planner {
 
+struct PairDebugPublishers {
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_all;
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_accepted;
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_best;
+};
+
 class PlayGround : public rclcpp::Node
 {
 public:
@@ -46,7 +56,8 @@ public:
   void initial(
     const std::shared_ptr<perception_3d::Perception3D_ROS>& perception_3d,
     const std::shared_ptr<mpc_critics::MPC_Critics_ROS>& mpc_critics,
-    const std::shared_ptr<trajectory_generators::Trajectory_Generators_ROS>& trajectory_generators);
+    const std::shared_ptr<trajectory_generators::Trajectory_Generators_ROS>& trajectory_generators,
+    const std::shared_ptr<local_planner::Local_Planner>& local_planner);
 
 private:
 
@@ -56,7 +67,9 @@ private:
   std::shared_ptr<perception_3d::Perception3D_ROS> perception_3d_ros_;
   std::shared_ptr<mpc_critics::MPC_Critics_ROS> mpc_critics_ros_;
   std::shared_ptr<trajectory_generators::Trajectory_Generators_ROS> trajectory_generators_ros_;
-  std::shared_ptr<std::vector<base_trajectory::Trajectory>> trajectories_;
+  std::shared_ptr<local_planner::Local_Planner> local_planner_;
+
+  std::vector<std::string> test_trajectory_generators_;
 
   visualization_msgs::msg::MarkerArray robot_cuboid_;
   visualization_msgs::msg::Marker marker_edge_;
@@ -69,6 +82,7 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_accepted_trajectory_pose_array_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_obstacle_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_robot_cuboid_;
+  std::map<std::string, PairDebugPublishers> pair_publishers_;
 
   //@ function
   void parseCuboid();
@@ -76,7 +90,6 @@ private:
   void trajectory2posearray_cuboids(const base_trajectory::Trajectory& a_traj, 
                                       geometry_msgs::msg::PoseArray& pose_arr,
                                       pcl::PointCloud<pcl::PointXYZ>& cuboids_pcl);
-  void getBestTrajectory(std::string traj_gen_name, base_trajectory::Trajectory& best_traj);
 }; 
 
 PlayGround::PlayGround(std::string name): Node(name)
@@ -84,31 +97,57 @@ PlayGround::PlayGround(std::string name): Node(name)
   name_ = name;
   clock_ = this->get_clock();
 
-  pub_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("all_trajectories", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+  auto latched_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+  pub_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("all_trajectories", latched_qos);
 
   clicked_point_sub_ = this->create_subscription<geometry_msgs::msg::PointStamped>(
       "clicked_point", 1, 
       std::bind(&PlayGround::cbClickedPoint, this, std::placeholders::_1));
   
-  pub_prune_plan_ = this->create_publisher<nav_msgs::msg::Path>("prune_plan", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
-  pub_best_trajectory_pose_ = this->create_publisher<geometry_msgs::msg::PoseArray>("best_trajectory", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
-  pub_accepted_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("accepted_trajectories", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
-  pub_obstacle_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("obstacle",
-              rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
-  pub_robot_cuboid_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("robot_cuboid", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
+  pub_prune_plan_ = this->create_publisher<nav_msgs::msg::Path>("prune_plan", latched_qos);
+  pub_best_trajectory_pose_ = this->create_publisher<geometry_msgs::msg::PoseArray>("best_trajectory", latched_qos);
+  pub_accepted_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("accepted_trajectories", latched_qos);
+  pub_obstacle_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("obstacle", latched_qos);
+  pub_robot_cuboid_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("robot_cuboid", latched_qos);
 }
 
-void PlayGround::initial(const std::shared_ptr<perception_3d::Perception3D_ROS>& perception_3d,
-                          const std::shared_ptr<mpc_critics::MPC_Critics_ROS>& mpc_critics,
-                            const std::shared_ptr<trajectory_generators::Trajectory_Generators_ROS>& trajectory_generators){
+void PlayGround::initial(
+    const std::shared_ptr<perception_3d::Perception3D_ROS>& perception_3d,
+    const std::shared_ptr<mpc_critics::MPC_Critics_ROS>& mpc_critics,
+    const std::shared_ptr<trajectory_generators::Trajectory_Generators_ROS>& trajectory_generators,
+    const std::shared_ptr<local_planner::Local_Planner>& local_planner){
   perception_3d_ros_ = perception_3d;
   mpc_critics_ros_ = mpc_critics;
   trajectory_generators_ros_ = trajectory_generators;
-  parseCuboid();  
+  local_planner_ = local_planner;
+
+  std::vector<std::string> default_generators = {
+    "dd_simple_sim2", "dd_simple_sim5", "dd_simple_backward"
+  };
+  this->declare_parameter("test_trajectory_generators", rclcpp::ParameterValue(default_generators));
+  this->get_parameter("test_trajectory_generators", test_trajectory_generators_);
+
+  auto latched_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+  for (const auto& gen_name : test_trajectory_generators_) {
+    PairDebugPublishers pubs;
+    pubs.pub_all = this->create_publisher<geometry_msgs::msg::PoseArray>(
+      gen_name + "/all_trajectories", latched_qos);
+    pubs.pub_accepted = this->create_publisher<geometry_msgs::msg::PoseArray>(
+      gen_name + "/accepted_trajectories", latched_qos);
+    pubs.pub_best = this->create_publisher<geometry_msgs::msg::PoseArray>(
+      gen_name + "/best_trajectory", latched_qos);
+    pair_publishers_[gen_name] = pubs;
+    RCLCPP_INFO(
+      this->get_logger().get_child(name_),
+      "Registered test generator pair: %s (topics: %s/{all,accepted,best}_trajectories)",
+      gen_name.c_str(), gen_name.c_str());
+  }
+
+  parseCuboid();
 }
 
 void PlayGround::parseCuboid(){
-  marker_edge_.header.frame_id = perception_3d_ros_->getGlobalUtils()->getRobotFrame();;
+  marker_edge_.header.frame_id = perception_3d_ros_->getGlobalUtils()->getRobotFrame();
   marker_edge_.header.stamp = clock_->now();
   marker_edge_.action = visualization_msgs::msg::Marker::ADD;
   marker_edge_.type = visualization_msgs::msg::Marker::LINE_LIST;
@@ -145,156 +184,217 @@ void PlayGround::parseCuboid(){
 void PlayGround::trajectory2posearray_cuboids(const base_trajectory::Trajectory& a_traj, 
                                       geometry_msgs::msg::PoseArray& pose_arr,
                                       pcl::PointCloud<pcl::PointXYZ>& cuboids_pcl){
-
+  (void)cuboids_pcl;
   for(unsigned int i=0;i<a_traj.getPosesSize();i++){
       auto p = a_traj.getPose(i);
       pose_arr.poses.push_back(p.pose);
-      //@ For cuboids debug
-      //cuboids_pcl += a_traj.getCuboid(i);       
   }
-
-}
-
-void PlayGround::getBestTrajectory(std::string traj_gen_name, base_trajectory::Trajectory& best_traj){
-
-  //@ in case we have collision
-  best_traj.cost_ = -1;
-
-  double minimum_cost = 9999999;
-  geometry_msgs::msg::PoseArray accepted_pose_arr;
-  pcl::PointCloud<pcl::PointXYZ> cuboids_pcl;
-
-  for(auto traj_it=trajectories_->begin();traj_it!=trajectories_->end();traj_it++){
-
-    mpc_critics_ros_->scoreTrajectory(traj_gen_name, (*traj_it));
-    
-    if((*traj_it).cost_>=0 && (*traj_it).cost_<=minimum_cost){
-      best_traj = (*traj_it);
-      minimum_cost = (*traj_it).cost_;
-    }
-
-    if((*traj_it).cost_>=0){
-      trajectory2posearray_cuboids((*traj_it), accepted_pose_arr, cuboids_pcl);
-    }
-
-  }
-  accepted_pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  accepted_pose_arr.header.stamp = clock_->now();
-  pub_accepted_trajectory_pose_array_->publish(accepted_pose_arr);
-
-  geometry_msgs::msg::PoseArray best_pose_arr;
-  trajectory2posearray_cuboids(best_traj, best_pose_arr, cuboids_pcl);
-  best_pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  best_pose_arr.header.stamp = clock_->now();
-  pub_best_trajectory_pose_->publish(best_pose_arr);
-
 }
 
 void PlayGround::cbClickedPoint(const geometry_msgs::msg::PointStamped::SharedPtr clicked_goal){
   
   RCLCPP_INFO(this->get_logger(), "Got clicked point: %.2f, %.2f", clicked_goal->point.x, clicked_goal->point.y);
   
+  const auto now = clock_->now();
+  const std::string gbl_frame = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+  const std::string robot_frame = perception_3d_ros_->getGlobalUtils()->getRobotFrame();
+
   //@ publish robot cuboid
   robot_cuboid_.markers.clear();
-  marker_edge_.header.stamp = clock_->now();
+  marker_edge_.header.stamp = now;
   robot_cuboid_.markers.push_back(marker_edge_);
   pub_robot_cuboid_->publish(robot_cuboid_);
 
   /*
-  * Generate necessary information for trajectory usage
-  */
-  geometry_msgs::msg::TransformStamped trans_gbl2b;
-  nav_msgs::msg::Odometry robot_state;
-  nav_msgs::msg::Path prune_plan;
+   * Step 1: Prepare ONE frozen PlanningContext snapshot for all generator/critic pairs
+   */
+  local_planner::PlanningContext ctx;
+  ctx.stamp = now;
 
-  trans_gbl2b.transform.translation.x = 0.0;
-  trans_gbl2b.transform.translation.y = 0.0;
-  trans_gbl2b.transform.translation.z = 0.0;
-  trans_gbl2b.transform.rotation.x = 0.0;
-  trans_gbl2b.transform.rotation.y = 0.0;
-  trans_gbl2b.transform.rotation.z = 0.0;
-  trans_gbl2b.transform.rotation.w = 1.0;
-  
-  //simulate the robot speed is 0.3 m/s, and no angular speed. Change these two values to see differences of trajectories because of model predictive control
-  robot_state.twist.twist.linear.x = 0.4;
-  robot_state.twist.twist.angular.z = 0.0;
-  
-  //simulate a prune plan (which is usually come from pruned global plan)
-  prune_plan.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  prune_plan.header.stamp = clock_->now();
-  double dx = clicked_goal->point.x/20;
-  double dy = clicked_goal->point.y/20;
-  for(int i=0;i<20;i++){
+  ctx.robot_pose.header.frame_id = gbl_frame;
+  ctx.robot_pose.header.stamp = now;
+  ctx.robot_pose.child_frame_id = robot_frame;
+  ctx.robot_pose.transform.translation.x = 0.0;
+  ctx.robot_pose.transform.translation.y = 0.0;
+  ctx.robot_pose.transform.translation.z = 0.0;
+  ctx.robot_pose.transform.rotation.x = 0.0;
+  ctx.robot_pose.transform.rotation.y = 0.0;
+  ctx.robot_pose.transform.rotation.z = 0.0;
+  ctx.robot_pose.transform.rotation.w = 1.0;
+
+  // Simulate current robot speed (change to observe DWA window effects)
+  ctx.robot_state.twist.twist.linear.x = 0.4;
+  ctx.robot_state.twist.twist.angular.z = 0.0;
+  ctx.current_allowed_max_linear_speed = -1.0; // negative ignores speed cap
+
+  // Simulate a pruned plan toward clicked point
+  ctx.prune_plan.header.frame_id = gbl_frame;
+  ctx.prune_plan.header.stamp = now;
+  double dx = clicked_goal->point.x / 20.0;
+  double dy = clicked_goal->point.y / 20.0;
+  for (int i = 0; i < 20; ++i) {
     geometry_msgs::msg::PoseStamped pst;
-    pst.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+    pst.header.frame_id = gbl_frame;
     pst.pose.position.x = dx * i;
     pst.pose.position.y = dy * i;
-    prune_plan.poses.push_back(pst);
+    pst.pose.orientation.w = 1.0;
+    ctx.prune_plan.poses.push_back(pst);
   }
-  pub_prune_plan_->publish(prune_plan);
+  pub_prune_plan_->publish(ctx.prune_plan);
 
-  trajectory_generators_ros_->getSharedDataPtr()->robot_pose_ = trans_gbl2b;
-  trajectory_generators_ros_->getSharedDataPtr()->robot_state_ = robot_state;
-  trajectory_generators_ros_->getSharedDataPtr()->prune_plan_ = prune_plan;
-  //@ change max speed from perception shared data framework
-  trajectory_generators_ros_->getSharedDataPtr()->current_allowed_max_linear_speed_ = -1.0;//set this value to negative to ignore it
-
-  trajectory_generators_ros_->initializeTheories_wi_Shared_data();
-
-  geometry_msgs::msg::PoseArray pose_arr;
-  pcl::PointCloud<pcl::PointXYZ> cuboids_pcl;
-
-  trajectories_ = std::make_shared<std::vector<base_trajectory::Trajectory>>();
-
-  trajectory_generators_ros_->generateAllTrajectories("differential_drive_simple", trajectories_);
-  for (auto& a_traj : *trajectories_) {
-    if(a_traj.getPosesSize()>1)
-      trajectory2posearray_cuboids(a_traj, pose_arr, cuboids_pcl);
-  }
-
-  pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  pose_arr.header.stamp = clock_->now();
-  pub_trajectory_pose_array_->publish(pose_arr);
-  
-  /*
-  ~ Above code section complete trajectories generation, now lets pass them to critics to score them
-  */
-
-  //@Update data for critics
-  std::unique_lock<mpc_critics::StackedScoringModel::model_mutex_t> critics_lock(*(mpc_critics_ros_->getStackedScoringModelPtr()->getMutex()));
-  //@ unless we come up with a better strcuture
-  //@ keep below for easy migration for ROS2
-  mpc_critics_ros_->getSharedDataPtr()->robot_pose_ = trans_gbl2b;
-  mpc_critics_ros_->getSharedDataPtr()->robot_state_ = robot_state;
-
-  //@ Create a point cloud block in front of robot, so some trajectories will be reject due to collision model --> local_planner_play_ground.yaml line: 98-99
-  pcl::PointCloud<pcl::PointXYZI>::Ptr obstacle;
-  obstacle.reset(new pcl::PointCloud<pcl::PointXYZI>());
-  obstacle->header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+  //@ Create a synthetic obstacle block in front of robot so collision critics reject colliding trajectories
+  pcl::PointCloud<pcl::PointXYZI>::Ptr obstacle(new pcl::PointCloud<pcl::PointXYZI>());
+  obstacle->header.frame_id = gbl_frame;
   pcl::PointXYZI pt1, pt2, pt3, pt4, pt5;
   pt1.x = 0.80; pt1.y = 0.60; pt1.z = 0.2;
   pt2.x = 0.75; pt2.y = 0.65; pt2.z = 0.2;
   pt3.x = 0.85; pt3.y = 0.55; pt3.z = 0.2;
   pt4.x = 0.70; pt4.y = 0.70; pt4.z = 0.2;
   pt5.x = 0.90; pt5.y = 0.50; pt5.z = 0.2;
-  //@ Need more than 5 point for kd-tree to generate, see: void updateData() in model_shared_data.h
-  obstacle->push_back(pt1);obstacle->push_back(pt2);obstacle->push_back(pt3);obstacle->push_back(pt4);obstacle->push_back(pt5);
+  obstacle->push_back(pt1);
+  obstacle->push_back(pt2);
+  obstacle->push_back(pt3);
+  obstacle->push_back(pt4);
+  obstacle->push_back(pt5);
+
   sensor_msgs::msg::PointCloud2 ros_msg_obstacle;
   pcl::toROSMsg(*obstacle, ros_msg_obstacle);
   pub_obstacle_->publish(ros_msg_obstacle);
 
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_ = obstacle;
-  mpc_critics_ros_->getSharedDataPtr()->prune_plan_ = prune_plan;
-  //@ Below function transform prune_plane from nav::msg to pcl type
-  //@ Below function generate kd-tree using aggregate observation
-  mpc_critics_ros_->updateSharedData();
-  base_trajectory::Trajectory best_traj;
-  getBestTrajectory("differential_drive_simple", best_traj);
+  ctx.pcl_perception = obstacle;
 
-  //@ Reset kd tree/observations because it is shared_ptr and copied from perception_ros
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_.reset(new pcl::PointCloud<pcl::PointXYZI>());
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_kdtree_.reset(new pcl::KdTreeFLANN<pcl::PointXYZI>());
+  //@ Build KD-tree & PCL prune plan once across all pairs
+  local_planner::Local_Planner::finalizeContextDerivedData(ctx);
 
+  /*
+   * Step 2: Evaluate all (generator, critic set) pairs against the single PlanningContext
+   */
+  auto results = local_planner_->evaluatePairs(ctx, test_trajectory_generators_);
+
+  /*
+   * Step 3: Arbitrate across pairs ("best among best")
+   */
+  auto decision = local_planner_->arbitrateTrajectories(ctx, results);
+
+  /*
+   * Step 4: Report and visualize each pair + the arbitrated winning trajectory
+   */
+  geometry_msgs::msg::PoseArray combined_all_arr;
+  geometry_msgs::msg::PoseArray combined_accepted_arr;
+  geometry_msgs::msg::PoseArray arbitrated_best_arr;
+  pcl::PointCloud<pcl::PointXYZ> cuboids_pcl;
+
+  for (const auto& res : results) {
+    geometry_msgs::msg::PoseArray pair_all_arr;
+    geometry_msgs::msg::PoseArray pair_accepted_arr;
+    geometry_msgs::msg::PoseArray pair_best_arr;
+
+    for (const auto& traj : res.all_trajectories) {
+      if (traj.getPosesSize() > 1) {
+        trajectory2posearray_cuboids(traj, pair_all_arr, cuboids_pcl);
+        trajectory2posearray_cuboids(traj, combined_all_arr, cuboids_pcl);
+      }
+    }
+    for (const auto& traj : res.accepted_trajectories) {
+      trajectory2posearray_cuboids(traj, pair_accepted_arr, cuboids_pcl);
+      trajectory2posearray_cuboids(traj, combined_accepted_arr, cuboids_pcl);
+    }
+    if (res.valid) {
+      trajectory2posearray_cuboids(res.best_traj, pair_best_arr, cuboids_pcl);
+    }
+
+    auto pub_it = pair_publishers_.find(res.pair_name);
+    if (pub_it != pair_publishers_.end()) {
+      pair_all_arr.header.frame_id = gbl_frame;
+      pair_all_arr.header.stamp = now;
+      pub_it->second.pub_all->publish(pair_all_arr);
+
+      pair_accepted_arr.header.frame_id = gbl_frame;
+      pair_accepted_arr.header.stamp = now;
+      pub_it->second.pub_accepted->publish(pair_accepted_arr);
+
+      pair_best_arr.header.frame_id = gbl_frame;
+      pair_best_arr.header.stamp = now;
+      pub_it->second.pub_best->publish(pair_best_arr);
+    }
+
+    std::ostringstream critic_ss;
+    for (const auto& kv : res.critic_costs) {
+      critic_ss << kv.first << "=" << kv.second << " ";
+    }
+    std::ostringstream reject_ss;
+    for (const auto& kv : res.reject_counts) {
+      reject_ss << kv.first << ":" << kv.second << " ";
+    }
+    const double rej_ratio = res.all_trajectories.empty()
+        ? 1.0
+        : 1.0 - (static_cast<double>(res.accepted_trajectories.size()) /
+                 static_cast<double>(res.all_trajectories.size()));
+
+    if (res.valid && res.best_traj.getPosesSize() > 0) {
+      const auto end_pose = res.best_traj.getPose(res.best_traj.getPosesSize() - 1).pose.position;
+      RCLCPP_INFO(
+        this->get_logger(),
+        "[%s] VALID | accepted=%zu/%zu (rej=%.2f) | best=(vx=%.2f, wz=%.2f, cost=%.3f, end=(%.2f, %.2f)) | "
+        "gen=%.2fms score=%.2fms | critics=[%s] | stats=[%s]",
+        res.pair_name.c_str(),
+        res.accepted_trajectories.size(),
+        res.all_trajectories.size(),
+        rej_ratio,
+        res.best_traj.xv_,
+        res.best_traj.thetav_,
+        res.best_traj.cost_,
+        end_pose.x,
+        end_pose.y,
+        res.generation_time_sec * 1000.0,
+        res.scoring_time_sec * 1000.0,
+        critic_ss.str().c_str(),
+        reject_ss.str().c_str());
+    } else {
+      RCLCPP_WARN(
+        this->get_logger(),
+        "[%s] REJECTED | accepted=%zu/%zu (rej=%.2f) | gen=%.2fms score=%.2fms | stats=[%s]",
+        res.pair_name.c_str(),
+        res.accepted_trajectories.size(),
+        res.all_trajectories.size(),
+        rej_ratio,
+        res.generation_time_sec * 1000.0,
+        res.scoring_time_sec * 1000.0,
+        reject_ss.str().c_str());
+    }
+  }
+
+  if (decision.success) {
+    trajectory2posearray_cuboids(decision.selected_traj, arbitrated_best_arr, cuboids_pcl);
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[ARBITER:%s] SELECTED '%s' (idx=%zu, reason=%s) | cmd=(vx=%.2f, wz=%.2f, cost=%.3f)",
+      local_planner_->getTrajectoryArbiter()->getName().c_str(),
+      decision.selected_pair_name.c_str(),
+      decision.selected_index,
+      decision.reason.c_str(),
+      decision.selected_traj.xv_,
+      decision.selected_traj.thetav_,
+      decision.selected_traj.cost_);
+  } else {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "[ARBITER:%s] NO WINNER (reason=%s)",
+      local_planner_->getTrajectoryArbiter()->getName().c_str(),
+      decision.reason.c_str());
+  }
+
+  combined_all_arr.header.frame_id = gbl_frame;
+  combined_all_arr.header.stamp = now;
+  pub_trajectory_pose_array_->publish(combined_all_arr);
+
+  combined_accepted_arr.header.frame_id = gbl_frame;
+  combined_accepted_arr.header.stamp = now;
+  pub_accepted_trajectory_pose_array_->publish(combined_accepted_arr);
+
+  arbitrated_best_arr.header.frame_id = gbl_frame;
+  arbitrated_best_arr.header.stamp = now;
+  pub_best_trajectory_pose_->publish(arbitrated_best_arr);
 }
 }//ns
 
@@ -306,19 +406,32 @@ int main(int argc, char** argv){
   auto node_tg = std::make_shared<trajectory_generators::Trajectory_Generators_ROS>("trajectory_generators");
   auto node_mc = std::make_shared<mpc_critics::MPC_Critics_ROS>("mpc_critics");
   auto node_p3 = std::make_shared<perception_3d::Perception3D_ROS>("perception_3d_local");
+  // Remap Local_Planner's volatile debug topics so they do not clash with PlayGround's transient_local RViz topics
+  rclcpp::NodeOptions lp_options;
+  lp_options.arguments({
+    "--ros-args",
+    "-r", "robot_cuboid:=local_planner/robot_cuboid",
+    "-r", "prune_plan:=local_planner/prune_plan",
+    "-r", "best_trajectory:=local_planner/best_trajectory",
+    "-r", "accepted_trajectory:=local_planner/accepted_trajectory",
+    "-r", "trajectory:=local_planner/trajectory",
+    "-r", "aggregated_pc:=local_planner/aggregated_pc"
+  });
+  auto node_lp = std::make_shared<local_planner::Local_Planner>("local_planner", lp_options);
   auto node_lppg = std::make_shared<local_planner::PlayGround>("local_planner_play_ground");
  
   executor.add_node(node_tg);
   executor.add_node(node_mc);
   executor.add_node(node_p3);
+  executor.add_node(node_lp);
   executor.add_node(node_lppg);
 
   node_tg->initial();
   node_mc->initial();
   node_p3->initial();
-  node_lppg->initial(node_p3, node_mc, node_tg);
+  node_lp->initial(node_p3, node_mc, node_tg);
+  node_lppg->initial(node_p3, node_mc, node_tg, node_lp);
   executor.spin();
-
 
   rclcpp::shutdown();
 

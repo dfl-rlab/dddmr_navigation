@@ -55,6 +55,7 @@ class Trajectory_Generators_ROS : public rclcpp::Node {
     StackedGenerator* getStackedGeneratorPtr(){return stacked_generator_;}  
     
     bool theoryExists(std::string pname);
+    std::vector<std::string> getPluginNames() const { return plugins_; }
     void initial();
 
   private:

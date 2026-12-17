@@ -55,7 +55,7 @@ double CollisionModel::scoreTrajectory(base_trajectory::Trajectory &traj){
   }
   
 
-
+  double distance = 0.01;
   for(unsigned int i=0;i<traj.getPosesSize();i++){
 
     base_trajectory::cuboid_min_max_t cmmt = traj.getCuboidMinMax(i);
@@ -140,11 +140,14 @@ double CollisionModel::scoreTrajectory(base_trajectory::Trajectory &traj){
       else{
         //@implement obstacle distance as rating?
         //traj.cost_ += obstacle_distance;
+        double tmp_distance = sqrt(dp.x*dp.x+dp.y*dp.y+dp.z*dp.z);
+        if(tmp_distance>distance)
+          distance = tmp_distance;
       }
     }
   }
   //@ there is obstacle, but the collision is passed, therefore return 0.0
-  return 0.0;
+  return distance;
 }
 
 }//end of name space

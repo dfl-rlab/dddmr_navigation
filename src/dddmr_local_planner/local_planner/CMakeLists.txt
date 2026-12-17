@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.5)
 project(local_planner)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -68,6 +72,7 @@ include_directories(
 # local_planner
 add_library(local_planner SHARED
   src/local_planner.cpp
+  src/trajectory_arbiter.cpp
 )
 target_link_libraries(local_planner
   ${PCL_LIBRARIES}

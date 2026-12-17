@@ -72,16 +72,31 @@ void StackedScoringModel::addPluginByTraj(std::string traj_name, std::shared_ptr
 
 }
 
+bool StackedScoringModel::hasCritics(const std::string& traj_gen_name) const
+{
+  auto it = models_map_.find(traj_gen_name);
+  return it != models_map_.end() && !it->second.empty();
+}
+
 void StackedScoringModel::scoreTrajectory(std::string traj_gen_name, base_trajectory::Trajectory& one_traj){
   
   one_traj.rejected_by_ = "pass";
+  one_traj.critic_costs_.clear();
 
-  for (std::vector<std::shared_ptr<ScoringModel> >::iterator model =  models_map_[traj_gen_name].begin(); model !=  models_map_[traj_gen_name].end();
-       ++model)
+  auto map_it = models_map_.find(traj_gen_name);
+  if (map_it == models_map_.end() || map_it->second.empty()) {
+    RCLCPP_ERROR(logger_->get_logger(), "No critics configured for trajectory generator: %s", traj_gen_name.c_str());
+    one_traj.cost_ = -1.0;
+    one_traj.rejected_by_ = "no_critics_configured";
+    return;
+  }
+
+  for (auto model = map_it->second.begin(); model != map_it->second.end(); ++model)
   {
     
     RCLCPP_DEBUG(logger_->get_logger(), "Rate trajectory by critics: %s", (*model)->getModelName().c_str());
     double return_cost = (*model)->scoreTrajectory(one_traj);
+    one_traj.critic_costs_[(*model)->getModelName()] = return_cost;
     if(return_cost<0){
       one_traj.cost_ = return_cost;
       one_traj.rejected_by_ = (*model)->getModelName();

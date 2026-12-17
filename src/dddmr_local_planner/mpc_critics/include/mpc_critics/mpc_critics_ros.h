@@ -48,6 +48,7 @@ class MPC_Critics_ROS : public rclcpp::Node {
     void updateSharedData(); 
     
     void scoreTrajectory(std::string traj_gen_name, base_trajectory::Trajectory& one_traj);
+    bool hasCritics(const std::string& traj_gen_name) const;
 
     StackedScoringModel* getStackedScoringModelPtr(){return stacked_scoring_model_;}  
 

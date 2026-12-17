@@ -535,8 +535,18 @@ bool P2PMoveBase::executeCycle(const std::shared_ptr<rclcpp_action::ServerGoalHa
         return false;
       }
 
-      base_trajectory::Trajectory best_traj;
-      dddmr_sys_core::PlannerState PS = LP_->computeVelocityCommand(STATE_->main_trajectory_generator_, best_traj);
+      local_planner::ArbitrationDecision decision;
+      dddmr_sys_core::PlannerState PS = LP_->computeVelocityCommands(STATE_->main_trajectory_generators_, decision);
+      base_trajectory::Trajectory best_traj = decision.selected_traj;
+      if (STATE_->main_trajectory_generators_.size() > 1) {
+        RCLCPP_INFO_THROTTLE(
+          this->get_logger(), *clock_, 1000,
+          "Arbiter selected '%s' (reason=%s, vx=%.2f, wz=%.2f)",
+          decision.selected_pair_name.c_str(),
+          decision.reason.c_str(),
+          best_traj.xv_,
+          best_traj.thetav_);
+      }
 
       if(PS == dddmr_sys_core::PlannerState::TRAJECTORY_FOUND){
         STATE_->last_valid_control_ = clock_->now();
@@ -679,8 +689,8 @@ bool P2PMoveBase::executeCycle(const std::shared_ptr<rclcpp_action::ServerGoalHa
         GPM_->copyPlan(plan);
         LP_->setPlan(plan);
       }
-      base_trajectory::Trajectory best_traj;
-      dddmr_sys_core::PlannerState PS = LP_->computeVelocityCommand(STATE_->main_trajectory_generator_, best_traj);
+      local_planner::ArbitrationDecision decision;
+      dddmr_sys_core::PlannerState PS = LP_->computeVelocityCommands(STATE_->main_trajectory_generators_, decision);
 
       if(PS == dddmr_sys_core::PlannerState::TRAJECTORY_FOUND){
         STATE_->last_valid_control_ = clock_->now();

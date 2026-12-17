@@ -32,7 +32,8 @@
 
 namespace local_planner {
 
-Local_Planner::Local_Planner(const std::string& name): Node(name)
+Local_Planner::Local_Planner(const std::string& name, const rclcpp::NodeOptions& options)
+: Node(name, options)
 {
   name_ = name;
   clock_ = this->get_clock();
@@ -90,6 +91,56 @@ void Local_Planner::initial(
   this->get_parameter("controller_frequency", controller_frequency_);
   RCLCPP_INFO(this->get_logger(), "controller_frequency: %.2f", controller_frequency_);
 
+  declare_parameter("arbiter.type", rclcpp::ParameterValue("rejection_threshold"));
+  this->get_parameter("arbiter.type", arbiter_type_);
+  RCLCPP_INFO(this->get_logger(), "arbiter.type: %s", arbiter_type_.c_str());
+
+  declare_parameter("arbiter.rejection_threshold", rclcpp::ParameterValue(0.5));
+  this->get_parameter("arbiter.rejection_threshold", arbiter_rejection_threshold_);
+  RCLCPP_INFO(this->get_logger(), "arbiter.rejection_threshold: %.2f", arbiter_rejection_threshold_);
+
+  declare_parameter("arbiter.allow_fallback_to_lowest_rejection", rclcpp::ParameterValue(true));
+  this->get_parameter("arbiter.allow_fallback_to_lowest_rejection", arbiter_allow_fallback_);
+  RCLCPP_INFO(this->get_logger(), "arbiter.allow_fallback_to_lowest_rejection: %d", arbiter_allow_fallback_);
+
+  declare_parameter("arbiter.short_pair_name", rclcpp::ParameterValue(three_mode_arbiter_config_.short_pair_name));
+  this->get_parameter("arbiter.short_pair_name", three_mode_arbiter_config_.short_pair_name);
+  declare_parameter("arbiter.long_pair_name", rclcpp::ParameterValue(three_mode_arbiter_config_.long_pair_name));
+  this->get_parameter("arbiter.long_pair_name", three_mode_arbiter_config_.long_pair_name);
+  declare_parameter("arbiter.backward_pair_name", rclcpp::ParameterValue(three_mode_arbiter_config_.backward_pair_name));
+  this->get_parameter("arbiter.backward_pair_name", three_mode_arbiter_config_.backward_pair_name);
+
+  declare_parameter("arbiter.short_rejection_threshold", rclcpp::ParameterValue(three_mode_arbiter_config_.short_rejection_threshold));
+  this->get_parameter("arbiter.short_rejection_threshold", three_mode_arbiter_config_.short_rejection_threshold);
+  declare_parameter("arbiter.long_rejection_threshold", rclcpp::ParameterValue(three_mode_arbiter_config_.long_rejection_threshold));
+  this->get_parameter("arbiter.long_rejection_threshold", three_mode_arbiter_config_.long_rejection_threshold);
+  declare_parameter("arbiter.backward_rejection_threshold", rclcpp::ParameterValue(three_mode_arbiter_config_.backward_rejection_threshold));
+  this->get_parameter("arbiter.backward_rejection_threshold", three_mode_arbiter_config_.backward_rejection_threshold);
+
+  if (!trajectory_arbiter_) {
+    if (arbiter_type_ == "three_mode_rejection") {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "arbiter three_mode_rejection: short=%s(thr=%.2f), long=%s(thr=%.2f), backward=%s(thr=%.2f)",
+        three_mode_arbiter_config_.short_pair_name.c_str(),
+        three_mode_arbiter_config_.short_rejection_threshold,
+        three_mode_arbiter_config_.long_pair_name.c_str(),
+        three_mode_arbiter_config_.long_rejection_threshold,
+        three_mode_arbiter_config_.backward_pair_name.c_str(),
+        three_mode_arbiter_config_.backward_rejection_threshold);
+      trajectory_arbiter_ = std::make_shared<ThreeModeRejectionArbiter>(three_mode_arbiter_config_);
+    } else {
+      if (arbiter_type_ != "rejection_threshold") {
+        RCLCPP_WARN(
+          this->get_logger().get_child(name_),
+          "Unknown arbiter.type '%s'; falling back to 'rejection_threshold'.",
+          arbiter_type_.c_str());
+      }
+      trajectory_arbiter_ = std::make_shared<RejectionThresholdArbiter>(
+        arbiter_rejection_threshold_, arbiter_allow_fallback_);
+    }
+  }
+
 
   //@Initialize transform listener and broadcaster
   tf_listener_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -140,6 +191,16 @@ void Local_Planner::initial(
   //@Initial pcl ptr
   pcl_global_plan_.reset(new pcl::PointCloud<pcl::PointXYZ>);
   kdtree_global_plan_.reset(new pcl::KdTreeFLANN<pcl::PointXYZ>());
+
+  //@ Validate that each declared trajectory generator has a paired critic set
+  for (const auto& gen_name : trajectory_generators_ros_->getPluginNames()) {
+    if (!mpc_critics_ros_->hasCritics(gen_name)) {
+      RCLCPP_WARN(
+        this->get_logger().get_child(name_),
+        "Trajectory generator '%s' has no paired critics configured in mpc_critics.",
+        gen_name.c_str());
+    }
+  }
 }
 
 Local_Planner::~Local_Planner(){
@@ -192,27 +253,39 @@ void Local_Planner::parseCuboid(){
 }
 
 void Local_Planner::syncRobotState(nav_msgs::msg::Odometry& odom, ackermann_msgs::msg::AckermannDriveStamped& ackermann_drive_state){
+  std::lock_guard<std::mutex> lock(robot_state_mutex_);
   odom = robot_state_;
   ackermann_drive_state = ackermann_drive_state_;
 }
 
 void Local_Planner::cbOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-  robot_state_ = *msg;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    robot_state_ = *msg;
+    got_odom_ = true;
+  }
   updateGlobalPose();
-  got_odom_ = true;
 }
 
 void Local_Planner::cbSteeringState(const ackermann_msgs::msg::AckermannDriveStamped::SharedPtr msg){
-  ackermann_drive_state_ = *msg;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    ackermann_drive_state_ = *msg;
+  }
   updateGlobalPose();
 }
 
 double Local_Planner::getShortestAngleFromPose2RobotHeading(tf2::Transform m_pose){
 
+  geometry_msgs::msg::TransformStamped trans_gbl2b_copy;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    trans_gbl2b_copy = trans_gbl2b_;
+  }
   //@Transform trans_gbl2b_ to tf2; Get baselink to global, so that we later can get base_link2gbl * gbl2lastpose
   tf2::Stamped<tf2::Transform> tf2_trans_gbl2b;
-  tf2::fromMsg(trans_gbl2b_, tf2_trans_gbl2b);
+  tf2::fromMsg(trans_gbl2b_copy, tf2_trans_gbl2b);
   auto tf2_trans_gbl2b_inverse = tf2_trans_gbl2b.inverse();
   //@Get baselink to last pose
   tf2::Transform tf2_baselink2prunelastpose;
@@ -274,6 +347,10 @@ bool Local_Planner::isInitialHeadingAligned(double m_tolerance){
 
   //@Update the value to critics that allow the robot to turn by shortest angle
   double yaw = getShortestAngleFromPose2RobotHeading(tf2_prune_pointing_pose);
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    heading_deviation_ = yaw;
+  }
   mpc_critics_ros_->getSharedDataPtr()->heading_deviation_ = yaw;
   
   RCLCPP_DEBUG(this->get_logger().get_child(name_), "Heading difference from the prune plan starting at %.2f is %.2f", heading_tracking_distance_, yaw);
@@ -307,6 +384,10 @@ bool Local_Planner::isGoalHeadingAligned(){
 
   //@Update the value to critics that allow the robot to turn by shortest angle
   double yaw = getShortestAngleFromPose2RobotHeading(tf2_trans_gbl2goal);
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    heading_deviation_ = yaw;
+  }
   mpc_critics_ros_->getSharedDataPtr()->heading_deviation_ = yaw;
   
   RCLCPP_DEBUG(this->get_logger().get_child(name_), "Heading difference to goal is %.2f", yaw);
@@ -321,11 +402,16 @@ bool Local_Planner::isGoalReached(){
   if(global_plan_.empty()){
     return false;
   }
+  geometry_msgs::msg::TransformStamped trans_gbl2b_copy;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    trans_gbl2b_copy = trans_gbl2b_;
+  }
   geometry_msgs::msg::PoseStamped final_pose;
   final_pose = global_plan_.back();
-  double dx = trans_gbl2b_.transform.translation.x - final_pose.pose.position.x;
-  double dy = trans_gbl2b_.transform.translation.y - final_pose.pose.position.y;
-  double dz = trans_gbl2b_.transform.translation.z - final_pose.pose.position.z;
+  double dx = trans_gbl2b_copy.transform.translation.x - final_pose.pose.position.x;
+  double dy = trans_gbl2b_copy.transform.translation.y - final_pose.pose.position.y;
+  double dz = trans_gbl2b_copy.transform.translation.z - final_pose.pose.position.z;
   double distance = sqrt(dx*dx + dy*dy + dz*dz);
   if(xy_goal_tolerance_>distance)
     return true;
@@ -368,22 +454,34 @@ double Local_Planner::getDistanceBTWPoseStamp(const geometry_msgs::msg::PoseStam
 }
 
 void Local_Planner::updateGlobalPose(){
+  geometry_msgs::msg::TransformStamped latest_pose;
+  bool updated = false;
   try
   {
-    trans_gbl2b_ = tf2Buffer_->lookupTransform(
+    latest_pose = tf2Buffer_->lookupTransform(
         global_frame_, robot_frame_, tf2::TimePointZero);
+    updated = true;
   }
   catch (tf2::TransformException& e)
   {
     RCLCPP_DEBUG(this->get_logger().get_child(name_), "%s: %s", name_.c_str(),e.what());
   }
+  builtin_interfaces::msg::Time stamp;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    if (updated) {
+      trans_gbl2b_ = latest_pose;
+    }
+    stamp = trans_gbl2b_.header.stamp;
+  }
   robot_cuboid_.markers.clear();
-  marker_edge_.header.stamp = trans_gbl2b_.header.stamp;
+  marker_edge_.header.stamp = stamp;
   robot_cuboid_.markers.push_back(marker_edge_);
   pub_robot_cuboid_->publish(robot_cuboid_);
 }
 
 geometry_msgs::msg::TransformStamped Local_Planner::getGlobalPose(){
+  std::lock_guard<std::mutex> lock(robot_state_mutex_);
   return trans_gbl2b_;
 }
 
@@ -395,12 +493,18 @@ void Local_Planner::prunePlan(double forward_distance, double backward_distance)
   prune_plan_.poses.clear();
   pcl_prune_plan_.clear();
 
+  geometry_msgs::msg::TransformStamped trans_gbl2b_copy;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    trans_gbl2b_copy = trans_gbl2b_;
+  }
+
   std::vector<int> pointIdxNKNSearch(1);
   std::vector<float> pointNKNSquaredDistance(1);
   pcl::PointXYZ robot_pose;
-  robot_pose.x = trans_gbl2b_.transform.translation.x;
-  robot_pose.y = trans_gbl2b_.transform.translation.y;
-  robot_pose.z = trans_gbl2b_.transform.translation.z;
+  robot_pose.x = trans_gbl2b_copy.transform.translation.x;
+  robot_pose.y = trans_gbl2b_copy.transform.translation.y;
+  robot_pose.z = trans_gbl2b_copy.transform.translation.z;
 
   if ( kdtree_global_plan_->nearestKSearch (robot_pose, 1, pointIdxNKNSearch, pointNKNSquaredDistance) <= 0 ){
     RCLCPP_DEBUG(this->get_logger().get_child(name_), "Ready to fix some exception here.");
@@ -421,7 +525,7 @@ void Local_Planner::prunePlan(double forward_distance, double backward_distance)
     pcl::PointXYZI pt;
     pt.x = global_plan_[i].pose.position.x; pt.y = global_plan_[i].pose.position.y; pt.z = global_plan_[i].pose.position.z;
     pt.intensity = -1; //@ we tag backward plan as negative for path_blocked_strategy(plugin) to distinguish the backward pose
-    pcl_prune_plan_.points.push_back(pt);
+    pcl_prune_plan_.push_back(pt);
     if(i<pointIdxNKNSearch[0]){
       backward_distance -= getDistanceBTWPoseStamp(last_pose, global_plan_[i]);
     }
@@ -443,7 +547,7 @@ void Local_Planner::prunePlan(double forward_distance, double backward_distance)
     else{
       pt.intensity = 1;
     }
-    pcl_prune_plan_.points.push_back(pt);
+    pcl_prune_plan_.push_back(pt);
 
     if(i>pointIdxNKNSearch[0]){
       forward_distance -= getDistanceBTWPoseStamp(last_pose, global_plan_[i]);
@@ -514,151 +618,427 @@ void Local_Planner::getBestTrajectory(std::string traj_gen_name, base_trajectory
 
 }
 
-dddmr_sys_core::PlannerState Local_Planner::computeVelocityCommand(std::string traj_gen_name, base_trajectory::Trajectory& best_traj){
-  
-  if(!got_odom_){
+void Local_Planner::finalizeContextDerivedData(PlanningContext& ctx){
+  if (!ctx.pcl_perception) {
+    ctx.pcl_perception.reset(new pcl::PointCloud<pcl::PointXYZI>());
+  }
+  if (!ctx.pcl_perception_kdtree) {
+    ctx.pcl_perception_kdtree.reset(new pcl::KdTreeFLANN<pcl::PointXYZI>());
+    if (ctx.pcl_perception->points.size() >= 5) {
+      ctx.pcl_perception_kdtree->setInputCloud(ctx.pcl_perception);
+    }
+  }
+  if (!ctx.pcl_prune_plan) {
+    ctx.pcl_prune_plan.reset(new pcl::PointCloud<pcl::PointXYZI>());
+    ctx.pcl_prune_plan->reserve(ctx.prune_plan.poses.size());
+    for (const auto& pose_stamped : ctx.prune_plan.poses) {
+      pcl::PointXYZI ipt;
+      ipt.x = pose_stamped.pose.position.x;
+      ipt.y = pose_stamped.pose.position.y;
+      ipt.z = pose_stamped.pose.position.z;
+      ipt.intensity = 0.0f;
+      ctx.pcl_prune_plan->push_back(ipt);
+    }
+  }
+}
+
+dddmr_sys_core::PlannerState Local_Planner::prepareContext(PlanningContext& ctx){
+
+  bool has_odom = false;
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    has_odom = got_odom_;
+  }
+  if (!has_odom) {
     RCLCPP_ERROR(this->get_logger().get_child(name_), "Odom is not received.");
     return dddmr_sys_core::TF_FAIL;
   }
 
-  if(!perception_3d_ros_->getStackedPerception()->isSensorOK()){
+  if (!perception_3d_ros_->getStackedPerception()->isSensorOK()) {
     RCLCPP_ERROR(this->get_logger().get_child(name_), "Perception 3D is not ok.");
     return dddmr_sys_core::PERCEPTION_MALFUNCTION;
   }
-  
-  if(!trajectory_generators_ros_->theoryExists(traj_gen_name)){
-    RCLCPP_ERROR(this->get_logger().get_child(name_), "Specified trajectory generator: %s is not declare in yaml nor not consistent", traj_gen_name.c_str());
+
+  ctx = PlanningContext{};
+  ctx.stamp = clock_->now();
+
+  {
+    std::unique_lock<perception_3d::StackedPerception::mutex_t> pct_lock(
+      *(perception_3d_ros_->getStackedPerception()->getMutex()));
+
+    //@ update current observation for scoring
+    //@ we need to visualize this for debug/justification
+    perception_3d_ros_->getStackedPerception()->aggregateObservations();
+
+    //@ forward_prune_/backward_prune_: should adapt to vehicle speed.
+    //@ prune plan is used by trajectory_generators/perception
+    //@ prune plan has to come after mutex lock, because global_plan_ros_sub_ resets global plan kd tree
+    prunePlan(forward_prune_, backward_prune_);
+
+    auto agg_obs = perception_3d_ros_->getSharedDataPtr()->aggregate_observation_;
+    if (agg_obs) {
+      sensor_msgs::msg::PointCloud2 ros2_aggregate_observation;
+      pcl::toROSMsg(*agg_obs, ros2_aggregate_observation);
+      pub_aggregate_observation_->publish(ros2_aggregate_observation);
+      //@ Copy observation so pct_lock can be released before KD-tree construction & pair evaluation
+      ctx.pcl_perception.reset(new pcl::PointCloud<pcl::PointXYZI>(*agg_obs));
+    } else {
+      ctx.pcl_perception.reset(new pcl::PointCloud<pcl::PointXYZI>());
+    }
+
+    perception_3d_ros_->getSharedDataPtr()->pcl_prune_plan_ = pcl_prune_plan_;
+
+    if ((clock_->now() - last_valid_prune_plan_).seconds() >= prune_plane_timeout_) {
+      RCLCPP_FATAL(
+        this->get_logger().get_child(name_),
+        "Deviate global plan too much, prepareContext() returns PRUNE_PLAN_FAIL.");
+      return dddmr_sys_core::PRUNE_PLAN_FAIL;
+    }
+
+    ctx.current_allowed_max_linear_speed =
+      perception_3d_ros_->getSharedDataPtr()->current_allowed_max_linear_speed_;
+    ctx.opinions = perception_3d_ros_->getStackedPerception()->getOpinions();
+    ctx.prune_plan = prune_plan_;
+  }
+
+  //@ Freeze robot state snapshot consistently once per cycle
+  {
+    std::lock_guard<std::mutex> lock(robot_state_mutex_);
+    ctx.robot_pose = trans_gbl2b_;
+    ctx.robot_state = robot_state_;
+    ctx.ackermann_drive_state = ackermann_drive_state_;
+    ctx.heading_deviation = heading_deviation_;
+  }
+
+  //@ Build KD-tree & PCL prune plan once for all generators and critics
+  finalizeContextDerivedData(ctx);
+
+  return dddmr_sys_core::TRAJECTORY_FOUND;
+}
+
+void Local_Planner::bindContextToSubsystems(const PlanningContext& ctx){
+  auto tg_sd = trajectory_generators_ros_->getSharedDataPtr();
+  tg_sd->robot_pose_ = ctx.robot_pose;
+  tg_sd->global_frame_ = ctx.robot_pose.header.frame_id;
+  tg_sd->base_frame_ = ctx.robot_pose.child_frame_id;
+  tg_sd->robot_state_ = ctx.robot_state;
+  tg_sd->ackermann_drive_state_ = ctx.ackermann_drive_state;
+  tg_sd->prune_plan_ = ctx.prune_plan;
+  tg_sd->current_allowed_max_linear_speed_ = ctx.current_allowed_max_linear_speed;
+
+  //@ Initialize all theories once using the shared snapshot
+  trajectory_generators_ros_->initializeTheories_wi_Shared_data();
+
+  auto critic_sd = mpc_critics_ros_->getSharedDataPtr();
+  critic_sd->robot_pose_ = ctx.robot_pose;
+  critic_sd->global_frame_ = ctx.robot_pose.header.frame_id;
+  critic_sd->base_frame_ = ctx.robot_pose.child_frame_id;
+  critic_sd->robot_state_ = ctx.robot_state;
+  critic_sd->ackermann_drive_state_ = ctx.ackermann_drive_state;
+  critic_sd->prune_plan_ = ctx.prune_plan;
+  critic_sd->pcl_prune_plan_ = ctx.pcl_prune_plan;
+  critic_sd->pcl_perception_ = ctx.pcl_perception;
+  critic_sd->pcl_perception_kdtree_ = ctx.pcl_perception_kdtree;
+  critic_sd->heading_deviation_ = ctx.heading_deviation;
+}
+
+PairEvaluationResult Local_Planner::evaluatePairLocked(const std::string& traj_gen_name){
+  PairEvaluationResult result;
+  result.pair_name = traj_gen_name;
+  result.best_traj.cost_ = -1.0;
+
+  if (!trajectory_generators_ros_->theoryExists(traj_gen_name)) {
+    RCLCPP_ERROR(
+      this->get_logger().get_child(name_),
+      "Specified trajectory generator '%s' is not declared in yaml.",
+      traj_gen_name.c_str());
+    return result;
+  }
+
+  if (!mpc_critics_ros_->hasCritics(traj_gen_name)) {
+    RCLCPP_ERROR(
+      this->get_logger().get_child(name_),
+      "No paired critics configured for trajectory generator '%s'.",
+      traj_gen_name.c_str());
+    return result;
+  }
+
+  auto gen_start = std::chrono::steady_clock::now();
+  auto local_trajectories = std::make_shared<std::vector<base_trajectory::Trajectory>>();
+  trajectory_generators_ros_->generateAllTrajectories(traj_gen_name, local_trajectories);
+  auto gen_end = std::chrono::steady_clock::now();
+  result.generation_time_sec = std::chrono::duration<double>(gen_end - gen_start).count();
+
+  auto score_start = std::chrono::steady_clock::now();
+  result.all_trajectories = std::move(*local_trajectories);
+  result.accepted_trajectories.reserve(result.all_trajectories.size());
+
+  for (auto& traj : result.all_trajectories) {
+    mpc_critics_ros_->scoreTrajectory(traj_gen_name, traj);
+
+    if (traj.cost_ >= 0.0) {
+      result.accepted_trajectories.push_back(traj);
+    }
+
+    result.rejected_trajectories[traj.rejected_by_].push_back(traj);
+    result.reject_counts[traj.rejected_by_]++;
+  }
+
+  trajectory_generators_ros_->expertScoring(
+    traj_gen_name,
+    result.accepted_trajectories,
+    result.rejected_trajectories,
+    result.best_traj);
+
+  auto score_end = std::chrono::steady_clock::now();
+  result.scoring_time_sec = std::chrono::duration<double>(score_end - score_start).count();
+
+  result.valid = (result.best_traj.cost_ >= 0.0);
+  if (result.valid) {
+    result.critic_costs = result.best_traj.critic_costs_;
+  }
+
+  RCLCPP_DEBUG(
+    this->get_logger().get_child(name_),
+    "Pair [%s]: gen=%.4fs score=%.4fs accepted=%zu/%zu valid=%d best_cost=%.4f",
+    traj_gen_name.c_str(),
+    result.generation_time_sec,
+    result.scoring_time_sec,
+    result.accepted_trajectories.size(),
+    result.all_trajectories.size(),
+    result.valid ? 1 : 0,
+    result.best_traj.cost_);
+
+  return result;
+}
+
+std::vector<PairEvaluationResult> Local_Planner::evaluatePairs(
+    PlanningContext& ctx,
+    const std::vector<std::string>& traj_gen_names){
+  finalizeContextDerivedData(ctx);
+
+  std::unique_lock<trajectory_generators::StackedGenerator::theory_mutex_t> tg_lock(
+    *(trajectory_generators_ros_->getStackedGeneratorPtr()->getMutex()));
+  std::unique_lock<mpc_critics::StackedScoringModel::model_mutex_t> critics_lock(
+    *(mpc_critics_ros_->getStackedScoringModelPtr()->getMutex()));
+
+  //@ Bind prepared context once for all trajectory generators and critics
+  bindContextToSubsystems(ctx);
+
+  //@ Ensure temporary shared_ptr references on ModelSharedData are always cleared on exit
+  struct CriticsCleanupGuard {
+    std::shared_ptr<mpc_critics::ModelSharedData> sd;
+    ~CriticsCleanupGuard() {
+      if (sd) {
+        sd->pcl_perception_.reset(new pcl::PointCloud<pcl::PointXYZI>());
+        sd->pcl_perception_kdtree_.reset(new pcl::KdTreeFLANN<pcl::PointXYZI>());
+      }
+    }
+  } cleanup_guard{mpc_critics_ros_->getSharedDataPtr()};
+
+  std::vector<PairEvaluationResult> results;
+  results.reserve(traj_gen_names.size());
+  for (const auto& traj_gen_name : traj_gen_names) {
+    results.push_back(evaluatePairLocked(traj_gen_name));
+  }
+
+  return results;
+}
+
+void Local_Planner::setTrajectoryArbiter(std::shared_ptr<TrajectoryArbiter> arbiter){
+  trajectory_arbiter_ = std::move(arbiter);
+  prev_arbitrated_index_ = -1;
+  prev_arbitrated_pair_name_.clear();
+}
+
+ArbitrationDecision Local_Planner::arbitrateTrajectories(
+    const PlanningContext& ctx,
+    const std::vector<PairEvaluationResult>& results){
+  // Single-pair calls (e.g. heading alignment or single-generator mode) pass through directly
+  if (results.size() == 1) {
+    ArbitrationDecision decision;
+    decision.pair_scores.resize(1, -1.0);
+    if (results[0].valid) {
+      decision.success = true;
+      decision.selected_index = 0;
+      decision.selected_pair_name = results[0].pair_name;
+      decision.selected_traj = results[0].best_traj;
+      decision.reason = "single_pair_passthrough";
+      if (!results[0].all_trajectories.empty()) {
+        decision.pair_scores[0] =
+            static_cast<double>(results[0].accepted_trajectories.size()) /
+            static_cast<double>(results[0].all_trajectories.size());
+      }
+    } else {
+      decision.success = false;
+      decision.selected_pair_name = results[0].pair_name;
+      decision.selected_traj.cost_ = -1.0;
+      decision.reason = "single_pair_invalid";
+    }
+    return decision;
+  }
+
+  if (!trajectory_arbiter_) {
+    trajectory_arbiter_ = std::make_shared<RejectionThresholdArbiter>(
+      arbiter_rejection_threshold_, arbiter_allow_fallback_);
+  }
+
+  ArbitrationObservation obs = buildArbitrationObservation(
+    ctx, results, prev_arbitrated_index_, prev_arbitrated_pair_name_);
+
+  ArbitrationDecision decision = trajectory_arbiter_->arbitrate(obs, results);
+
+  if (decision.success) {
+    prev_arbitrated_index_ = static_cast<int>(decision.selected_index);
+    prev_arbitrated_pair_name_ = decision.selected_pair_name;
+    const double rej = (decision.selected_index < obs.candidates.size())
+        ? obs.candidates[decision.selected_index].rejection_ratio
+        : -1.0;
+    RCLCPP_DEBUG(
+      this->get_logger().get_child(name_),
+      "Arbiter [%s] selected pair '%s' (idx=%zu, rej=%.2f, cost=%.3f, reason=%s)",
+      trajectory_arbiter_->getName().c_str(),
+      decision.selected_pair_name.c_str(),
+      decision.selected_index,
+      rej,
+      decision.selected_traj.cost_,
+      decision.reason.c_str());
+  } else {
+    RCLCPP_DEBUG(
+      this->get_logger().get_child(name_),
+      "Arbiter [%s] found no valid trajectory (reason=%s)",
+      trajectory_arbiter_->getName().c_str(),
+      decision.reason.c_str());
+  }
+
+  return decision;
+}
+
+void Local_Planner::publishEvaluationDebug(
+    const std::vector<PairEvaluationResult>& results,
+    const ArbitrationDecision* decision){
+  geometry_msgs::msg::PoseArray all_pose_arr;
+  geometry_msgs::msg::PoseArray accepted_pose_arr;
+  geometry_msgs::msg::PoseArray best_pose_arr;
+  pcl::PointCloud<pcl::PointXYZ> cuboids_pcl;
+
+  for (const auto& res : results) {
+    for (const auto& traj : res.all_trajectories) {
+      if (traj.getPosesSize() > 1) {
+        trajectory2posearray_cuboids(traj, all_pose_arr, cuboids_pcl);
+      }
+    }
+    for (const auto& traj : res.accepted_trajectories) {
+      trajectory2posearray_cuboids(traj, accepted_pose_arr, cuboids_pcl);
+    }
+    if (decision == nullptr && res.valid) {
+      trajectory2posearray_cuboids(res.best_traj, best_pose_arr, cuboids_pcl);
+    }
+  }
+  if (decision != nullptr && decision->success) {
+    trajectory2posearray_cuboids(decision->selected_traj, best_pose_arr, cuboids_pcl);
+  }
+
+  const auto now = clock_->now();
+  const auto frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+
+  all_pose_arr.header.frame_id = frame_id;
+  all_pose_arr.header.stamp = now;
+  pub_trajectory_pose_array_->publish(all_pose_arr);
+
+  accepted_pose_arr.header.frame_id = frame_id;
+  accepted_pose_arr.header.stamp = now;
+  pub_accepted_trajectory_pose_array_->publish(accepted_pose_arr);
+
+  best_pose_arr.header.frame_id = frame_id;
+  best_pose_arr.header.stamp = now;
+  pub_best_trajectory_pose_->publish(best_pose_arr);
+}
+
+dddmr_sys_core::PlannerState Local_Planner::computeVelocityCommands(
+    const std::vector<std::string>& traj_gen_names,
+    std::vector<PairEvaluationResult>& results){
+  ArbitrationDecision decision;
+  return computeVelocityCommands(traj_gen_names, decision, &results);
+}
+
+dddmr_sys_core::PlannerState Local_Planner::computeVelocityCommands(
+    const std::vector<std::string>& traj_gen_names,
+    ArbitrationDecision& decision,
+    std::vector<PairEvaluationResult>* out_results){
+  decision = ArbitrationDecision{};
+  decision.selected_traj.cost_ = -1.0;
+  if (out_results != nullptr) {
+    out_results->clear();
+  }
+
+  if (traj_gen_names.empty()) {
+    RCLCPP_ERROR(this->get_logger().get_child(name_), "No trajectory generators specified.");
     return dddmr_sys_core::CONFIGURATION_ERROR;
   }
 
-  //for timing that gives real time even in simulation
+  for (const auto& traj_gen_name : traj_gen_names) {
+    if (!trajectory_generators_ros_->theoryExists(traj_gen_name)) {
+      RCLCPP_ERROR(
+        this->get_logger().get_child(name_),
+        "Specified trajectory generator: %s is not declare in yaml nor not consistent",
+        traj_gen_name.c_str());
+      return dddmr_sys_core::CONFIGURATION_ERROR;
+    }
+  }
+
+  // for timing that gives real time even in simulation
   control_loop_time_ = clock_->now();
 
-  std::unique_lock<perception_3d::StackedPerception::mutex_t> pct_lock(*(perception_3d_ros_->getStackedPerception()->getMutex()));
-  
-  //@ update current observation for scoring
-  //@ we need to visualized this for debug/justification
-  perception_3d_ros_->getStackedPerception()->aggregateObservations();
-
-  //@ forward_prune_/backward_prune_: should adapt to vehicle speed.
-  //@ prune plan are used by trajectory_generators/perception
-  //@ prune plan has to come after mutex lock, because global_plan_ros_sub_ reset global plan kd tree
-  prunePlan(forward_prune_, backward_prune_);
-
-  sensor_msgs::msg::PointCloud2 ros2_aggregate_onservation;
-  pcl::toROSMsg(*(perception_3d_ros_->getSharedDataPtr()->aggregate_observation_), ros2_aggregate_onservation);
-  pub_aggregate_observation_->publish(ros2_aggregate_onservation);
-  if((clock_->now()-trans_gbl2b_.header.stamp).seconds() > 2.0){
-    //RCLCPP_ERROR(this->get_logger().get_child(name_), "TF out of date in local planner, the local planner wont go further.");
-    //return dddmr_sys_core::TF_FAIL;
+  PlanningContext ctx;
+  dddmr_sys_core::PlannerState prep_state = prepareContext(ctx);
+  if (prep_state != dddmr_sys_core::TRAJECTORY_FOUND) {
+    return prep_state;
   }
 
-  //@ TODO: Compute cuboid of each pose and send to determineIsPathBlock
-  perception_3d_ros_->getSharedDataPtr()->pcl_prune_plan_ = pcl_prune_plan_;
-  //perception_3d_ros_->getStackedPerception()->determineIsPathBlock(pcl_prune_plan_);
+  std::vector<PairEvaluationResult> results = evaluatePairs(ctx, traj_gen_names);
+  decision = arbitrateTrajectories(ctx, results);
+  publishEvaluationDebug(results, &decision);
 
-  if((clock_->now()-last_valid_prune_plan_).seconds()>=prune_plane_timeout_){
-    RCLCPP_FATAL(this->get_logger().get_child(name_), "Deviate global plan too much, computeVelocityCommand() returns false.");
-    return dddmr_sys_core::PRUNE_PLAN_FAIL;
+  if (out_results != nullptr) {
+    *out_results = std::move(results);
   }
-
-  //Do not create a function to set the parameters unless a nice structure is found
-  //Below assignment of variables is useful when migrate to ROS2
-  trajectory_generators_ros_->getSharedDataPtr()->robot_pose_ = trans_gbl2b_;
-  trajectory_generators_ros_->getSharedDataPtr()->robot_state_ = robot_state_;
-  trajectory_generators_ros_->getSharedDataPtr()->ackermann_drive_state_ = ackermann_drive_state_;
-  trajectory_generators_ros_->getSharedDataPtr()->prune_plan_ = prune_plan_;
-  //@ change max speed from perception shared data framework
-  trajectory_generators_ros_->getSharedDataPtr()->current_allowed_max_linear_speed_ 
-                  = perception_3d_ros_->getSharedDataPtr()->current_allowed_max_linear_speed_;
-
-  trajectory_generators_ros_->initializeTheories_wi_Shared_data();
-
-  geometry_msgs::msg::PoseArray pose_arr;
-  pcl::PointCloud<pcl::PointXYZ> cuboids_pcl;
-
-  trajectories_ = std::make_shared<std::vector<base_trajectory::Trajectory>>();
-
-  #ifdef HAVE_SYS_TIME_H
-  struct timeval start, end;
-  double start_t, end_t, diff_t;
-  gettimeofday(&start, NULL);
-  #endif
-  
-  //@ We queue all trajectories in trajectories_, then score them one by one in getBestTrajectory()
-  //@ single thread validaed at 0.0004 seconds with 50 samples and 0.04 with 5000 samples
-  //@ omp validated at 0.003 seconds with 50 samples and 0.014 with 5000 samples
-  //@ omp can only be used when samples are large
-  trajectory_generators_ros_->generateAllTrajectories(traj_gen_name, trajectories_);
-  for (auto& a_traj : *trajectories_) {
-    if(a_traj.getPosesSize()>1)
-      trajectory2posearray_cuboids(a_traj, pose_arr, cuboids_pcl);
-  }
-  
-  #ifdef HAVE_SYS_TIME_H
-  gettimeofday(&end, NULL);
-  start_t = start.tv_sec + double(start.tv_usec) / 1e6;
-  end_t = end.tv_sec + double(end.tv_usec) / 1e6;
-  diff_t = end_t - start_t;
-  RCLCPP_WARN(this->get_logger(), "Trajectory generation time: %.9f", diff_t);
-  #endif
-
-  pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  pose_arr.header.stamp = clock_->now();
-  pub_trajectory_pose_array_->publish(pose_arr);
-
-  
-  //cuboids_pcl.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
-  //pub_cuboids_.publish(cuboids_pcl);
-  
-
-  //@Update data for critics
-  std::unique_lock<mpc_critics::StackedScoringModel::model_mutex_t> critics_lock(*(mpc_critics_ros_->getStackedScoringModelPtr()->getMutex()));
-  //@ unless we come up with a better strcuture
-  //@ keep below for easy migration for ROS2
-  mpc_critics_ros_->getSharedDataPtr()->robot_pose_ = trans_gbl2b_;
-  mpc_critics_ros_->getSharedDataPtr()->robot_state_ = robot_state_;
-  mpc_critics_ros_->getSharedDataPtr()->ackermann_drive_state_ = ackermann_drive_state_;
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_ = perception_3d_ros_->getSharedDataPtr()->aggregate_observation_;
-  mpc_critics_ros_->getSharedDataPtr()->prune_plan_ = prune_plan_;
-  //@ Below function transform prune_plane from nav::msg to pcl type
-  //@ Below function generate kd-tree using aggregate observation
-  mpc_critics_ros_->updateSharedData();
-  getBestTrajectory(traj_gen_name, best_traj);
 
   auto t_diff = clock_->now() - control_loop_time_;
   RCLCPP_DEBUG(this->get_logger().get_child(name_), "Full control cycle time: %.9f", t_diff.seconds());
 
-  if(t_diff.seconds() > 1./controller_frequency_){
-    RCLCPP_WARN(this->get_logger().get_child(name_), "Local planner control time exceed expect time: %.2f but is %.2f", 1./controller_frequency_, t_diff.seconds());
+  if (t_diff.seconds() > 1. / controller_frequency_) {
+    RCLCPP_WARN(
+      this->get_logger().get_child(name_),
+      "Local planner control time exceed expect time: %.2f but is %.2f",
+      1. / controller_frequency_, t_diff.seconds());
   }
   
-  //@ Reset kd tree/observations because it is shared_ptr and copied from perception_ros
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_.reset(new pcl::PointCloud<pcl::PointXYZI>());
-  mpc_critics_ros_->getSharedDataPtr()->pcl_perception_kdtree_.reset(new pcl::KdTreeFLANN<pcl::PointXYZI>());
-  
-  //@Loop opinions
-  std::vector<perception_3d::PerceptionOpinion> opinions = perception_3d_ros_->getStackedPerception()->getOpinions();
-  for(auto opinion_it=opinions.begin(); opinion_it!=opinions.end();opinion_it++){
-    if((*opinion_it)==perception_3d::PATH_BLOCKED_WAIT){
+  /*
+  //@ Loop opinions
+  for (const auto& opinion : ctx.opinions) {
+    if (opinion == perception_3d::PATH_BLOCKED_WAIT) {
       RCLCPP_WARN_THROTTLE(this->get_logger().get_child(name_), *clock_, 5000, "Found the prune plan is blocked, go to wait state.");
       return dddmr_sys_core::PATH_BLOCKED_WAIT;
-    }
-    else if((*opinion_it)==perception_3d::PATH_BLOCKED_REPLANNING){
+    } else if (opinion == perception_3d::PATH_BLOCKED_REPLANNING) {
       RCLCPP_WARN_THROTTLE(this->get_logger().get_child(name_), *clock_, 5000, "Found the prune plan is blocked, go to replanning.");
-      return dddmr_sys_core::PATH_BLOCKED_REPLANNING;      
+      return dddmr_sys_core::PATH_BLOCKED_REPLANNING;
     }
   }
-
-
-  if(best_traj.cost_<0){
+  */
+  if (!decision.success) {
     RCLCPP_WARN_THROTTLE(this->get_logger().get_child(name_), *clock_, 5000, "All trajectories are rejected by critics.");
     return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
-  else{
-    return dddmr_sys_core::TRAJECTORY_FOUND;
-  }
-  
+
+  return dddmr_sys_core::TRAJECTORY_FOUND;
+}
+
+dddmr_sys_core::PlannerState Local_Planner::computeVelocityCommand(std::string traj_gen_name, base_trajectory::Trajectory& best_traj){
+  ArbitrationDecision decision;
+  dddmr_sys_core::PlannerState state = computeVelocityCommands({traj_gen_name}, decision, nullptr);
+  best_traj = decision.selected_traj;
+  return state;
 }
 
 void Local_Planner::trajectory2posearray_cuboids(const base_trajectory::Trajectory& a_traj, 

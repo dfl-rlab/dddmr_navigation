@@ -96,7 +96,17 @@ State::State(const rclcpp::node_interfaces::NodeLoggingInterface::SharedPtr& m_l
   parameter_->declare_parameter("main_trajectory_generator", rclcpp::ParameterValue("differential_drive_simple"));
   rclcpp::Parameter main_trajectory_generator = parameter_->get_parameter("main_trajectory_generator");
   main_trajectory_generator_ = main_trajectory_generator.as_string();
-  RCLCPP_INFO(logger_->get_logger(), "main_trajectory_generator: %s", main_trajectory_generator_.c_str()); 
+  RCLCPP_INFO(logger_->get_logger(), "main_trajectory_generator: %s", main_trajectory_generator_.c_str());
+
+  parameter_->declare_parameter("main_trajectory_generators", rclcpp::ParameterValue(std::vector<std::string>{}));
+  rclcpp::Parameter main_trajectory_generators = parameter_->get_parameter("main_trajectory_generators");
+  main_trajectory_generators_ = main_trajectory_generators.as_string_array();
+  if (main_trajectory_generators_.empty()) {
+    main_trajectory_generators_.push_back(main_trajectory_generator_);
+  }
+  for (size_t i = 0; i < main_trajectory_generators_.size(); ++i) {
+    RCLCPP_INFO(logger_->get_logger(), "main_trajectory_generators[%zu]: %s", i, main_trajectory_generators_[i].c_str());
+  }
 
   parameter_->declare_parameter("heading_trajectory_generator", rclcpp::ParameterValue("differential_drive_rotate_shortest_angle"));
   rclcpp::Parameter heading_trajectory_generator = parameter_->get_parameter("heading_trajectory_generator");

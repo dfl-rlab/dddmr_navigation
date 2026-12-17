@@ -31,6 +31,8 @@
 #ifndef BASE_TRAJECTORY_H_
 #define BASE_TRAJECTORY_H_
 
+#include <map>
+#include <string>
 #include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 
@@ -114,6 +116,11 @@ namespace base_trajectory {
        * @brief  Return the string of the name who reject this trajectory
        */
        std::string rejected_by_;
+
+      /**
+       * @brief  Per-critic cost breakdown recorded during scoring
+       */
+       std::map<std::string, double> critic_costs_;
        
     private:
       nav_msgs::msg::Path trajectory_path_;

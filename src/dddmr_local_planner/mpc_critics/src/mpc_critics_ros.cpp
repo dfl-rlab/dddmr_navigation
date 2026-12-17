@@ -92,6 +92,10 @@ void MPC_Critics_ROS::scoreTrajectory(std::string traj_gen_name, base_trajectory
   stacked_scoring_model_->scoreTrajectory(traj_gen_name, one_traj);
 }
 
+bool MPC_Critics_ROS::hasCritics(const std::string& traj_gen_name) const {
+  return stacked_scoring_model_ != nullptr && stacked_scoring_model_->hasCritics(traj_gen_name);
+}
+
 void MPC_Critics_ROS::updateSharedData(){
   stacked_scoring_model_->getSharedDataPtr()->updateData();
 }
