@@ -31,6 +31,7 @@
 #ifndef PERCEPTION_3D_SHARED_DATA_H_
 #define PERCEPTION_3D_SHARED_DATA_H_
 
+#include <mutex>
 #include "rclcpp/rclcpp.hpp"
 
 /*For kd tree*/
@@ -86,6 +87,9 @@ class SharedData{
     std::recursive_mutex ground_kdtree_cb_mutex_;
     
     bool mapping_mode_;
+
+    // Protect the handoff of completed observation clouds.
+    std::recursive_mutex observation_mutex_;
   private:
 
 
