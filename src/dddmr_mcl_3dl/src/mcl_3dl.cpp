@@ -201,7 +201,10 @@ void MCL3dlNode::cbOdom(const nav_msgs::msg::Odometry::SharedPtr msg){
   tf2::Quaternion q_odom(odom_.rot_.x_, odom_.rot_.y_, odom_.rot_.z_, odom_.rot_.w_);
   tf2::Quaternion q_odom_prev_(odom_prev_.rot_.x_, odom_prev_.rot_.y_, odom_prev_.rot_.z_, odom_prev_.rot_.w_);
 
-  // Measure the shortest rotation since the last MCL update, without Euler singularities.
+  // Pitch (Y) is the middle axis in tf2's fixed-axis XYZ rotation sequence.
+  // Near pitch +/-90 degrees (gimbal lock), small rotations can
+  // cause large RPY differences.
+  // Use the relative quaternion to measure the shortest rotation.
   q_odom.normalize();
   q_odom_prev_.normalize();
   tf2::Quaternion q_delta = q_odom_prev_.inverse() * q_odom;

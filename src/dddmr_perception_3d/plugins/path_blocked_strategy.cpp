@@ -58,21 +58,21 @@ void PathBlockedStrategy::selfMark(){
   //@initial opinion as pass
   opinion_ = perception_3d::PASS;
 
+  pcl::PointCloud<pcl::PointXYZI>::ConstPtr observation;
+  {
+    std::unique_lock<std::recursive_mutex> lock(shared_data_->observation_mutex_);
+    observation = shared_data_->aggregate_observation_;
+  }
+
   //@ there is no obstacle, so return ratio 0
-  if(shared_data_->aggregate_observation_->points.size()<= 5 || shared_data_->pcl_prune_plan_.points.size()<=0){
+  if (!observation || observation->size() <= 5 || shared_data_->pcl_prune_plan_.empty()) {
     prune_plan_blocked_ratio_ = 0.0;
+    if (!observation) {
+      RCLCPP_WARN(node_->get_logger().get_child(name_), "Skipping KDTree construction: observation cloud is null.");
+    }
   }
   //@this method will return percent of point of pruneplan which conflict with obstacle  
   else{
-    
-    const auto observation = shared_data_->aggregate_observation_;
-    if (!observation || observation->empty()) {
-      prune_plan_blocked_ratio_ = 0.0;
-      RCLCPP_WARN(node_->get_logger().get_child(name_),
-        "Skipping KDTree construction: observation cloud is %s.", observation ? "empty" : "null");
-      return;
-    }
-
     pcl::KdTreeFLANN<pcl::PointXYZI>::Ptr pcl_perception_kdtree;
     pcl_perception_kdtree.reset(new pcl::KdTreeFLANN<pcl::PointXYZI>());
     pcl_perception_kdtree->setInputCloud(observation);

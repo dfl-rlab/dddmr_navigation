@@ -127,6 +127,7 @@ double StackedPerception::get_min_dGraphValue(const unsigned int index){
 
 void StackedPerception::aggregateObservations(){
 
+  std::unique_lock<std::recursive_mutex> lock(shared_data_->observation_mutex_);
   shared_data_->aggregate_observation_.reset(new pcl::PointCloud<pcl::PointXYZI>);
 
   for (std::vector<std::shared_ptr<Sensor> >::iterator plugin = plugins_.begin(); plugin != plugins_.end();
