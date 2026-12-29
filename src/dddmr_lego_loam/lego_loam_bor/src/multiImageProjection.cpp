@@ -259,6 +259,22 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
   this->get_parameter("imageProjection.deep_learning.objects_excluding_close_kernel_size", objects_excluding_close_kernel_size_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.objects_excluding_close_kernel_size: %d", objects_excluding_close_kernel_size_);
 
+  this->declare_parameter("imageProjection.deep_learning.yolo_image_size", rclcpp::ParameterValue(640));
+  this->get_parameter("imageProjection.deep_learning.yolo_image_size", yolo_image_size_);
+  if (yolo_image_size_ < 4) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "imageProjection.deep_learning.yolo_image_size (%d) must be >= 4; defaulting to 640",
+        yolo_image_size_);
+    yolo_image_size_ = 640;
+  } else if (yolo_image_size_ % 4 != 0) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "imageProjection.deep_learning.yolo_image_size (%d) is not divisible by 4; using %d for segH/segW",
+        yolo_image_size_, yolo_image_size_ / 4);
+  }
+  RCLCPP_INFO(this->get_logger(), "imageProjection.deep_learning.yolo_image_size: %d", yolo_image_size_);
+
   
   std::string filename = "my_file.txt"; // Replace with your file name
 
@@ -269,8 +285,8 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
 #ifdef TRT_ENABLED
   if(is_trt_engine_exist_){
     YoloV8Config config;
-    config.segH = 160;
-    config.segW = 160;
+    config.segH = yolo_image_size_ / 4;
+    config.segW = yolo_image_size_ / 4;
     config.segmentationThreshold = static_cast<float>(segmentation_threshold_);
     yolov8_ = std::make_shared<YoloV8>("", trt_model_path_, config);
   }

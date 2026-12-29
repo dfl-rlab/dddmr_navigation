@@ -179,6 +179,7 @@ class MultiImageProjection : public rclcpp::Node
     std::vector<int64_t> objects_excluding_labels_;
     double segmentation_threshold_;
     int objects_excluding_close_kernel_size_;
+    int yolo_image_size_;
     std::deque<cv::Mat> projected_image_queue_;
     
     double sensor_install_pitch_;
