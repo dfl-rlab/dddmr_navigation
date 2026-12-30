@@ -49,6 +49,9 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   _pub_projected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_image", 1);
   _pub_projected_selected_image = this->create_publisher<sensor_msgs::msg::Image>("projected_selected_image", 1);
   pub_merged_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("merged_cloud", 1);
+  _pub_selected_points = this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      "point_cloud_selection/selected_points",
+      rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
   
   pub_annotated_img_ = this->create_publisher<sensor_msgs::msg::Image>("annotated_image", 1);
   
@@ -244,6 +247,10 @@ ImageProjectionTool::ImageProjectionTool(std::string name, Channel<ProjectionOut
   this->declare_parameter("imageProjection.auto_label_boundary_kernel_shape", rclcpp::ParameterValue("rect"));
   this->get_parameter("imageProjection.auto_label_boundary_kernel_shape", auto_label_boundary_kernel_shape_);
   RCLCPP_INFO(this->get_logger(), "imageProjection.auto_label_boundary_kernel_shape: %s", auto_label_boundary_kernel_shape_.c_str());
+
+  this->declare_parameter("imageProjection.enable_perturbation", rclcpp::ParameterValue(true));
+  this->get_parameter("imageProjection.enable_perturbation", enable_perturbation_);
+  RCLCPP_INFO(this->get_logger(), "imageProjection.enable_perturbation: %d", enable_perturbation_);
   for(int i=0; i<projected_image_stack_size_; i++){
     std::string topic_name = "projected_point_cloud_" + std::to_string(i);
     point_cloud_publishers_vector_.push_back(
@@ -706,6 +713,8 @@ void ImageProjectionTool::projectPointCloud() {
     _full_info_cloud->points[index].intensity = range;
   }
 
+  fillEmptyRowsByInterpolation(projected_image);
+
   // cliffSegmentation(projected_intensity_image, projected_intensity_cloud);
 
   //@ queue projected image and point cloud
@@ -760,12 +769,100 @@ void ImageProjectionTool::projectPointCloud() {
       +"_vstack"+std::to_string(projected_image_stack_size_);
     std::string file_name = mapping_dir_string_ + "/" + timestamp + "_" + spec + ".png";
     cv::imwrite(file_name, projected_stack_result_);
+    RCLCPP_INFO(this->get_logger(), "Saved projected image: %s", file_name.c_str());
     last_save_depth_img_time_ = image_time;
-    for(int i_ptb=0; i_ptb<3; i_ptb++){
-      autoLabelProjectedIntensityImages(i_ptb);
+    if (enable_perturbation_) {
+      for(int i_ptb=0; i_ptb<3; i_ptb++){
+        autoLabelProjectedIntensityImages(i_ptb);
+      }
     }
   }
   
+}
+
+void ImageProjectionTool::fillEmptyRowsByInterpolation(cv::Mat& projected_image) {
+  fillEmptyRowsByInterpolation(projected_image, _range_mat);
+}
+
+void ImageProjectionTool::fillEmptyRowsByInterpolation(
+    cv::Mat& projected_image, const Eigen::MatrixXf& range_mat) {
+  if (_vertical_scans <= 2 || _horizontal_scans <= 0 ||
+      range_mat.rows() != _vertical_scans || range_mat.cols() != _horizontal_scans ||
+      projected_image.rows != _vertical_scans || projected_image.cols != _horizontal_scans) {
+    return;
+  }
+
+  // Identify rows that are completely empty in range_mat
+  std::vector<bool> row_has_data(_vertical_scans, false);
+  for (int r = 0; r < _vertical_scans; ++r) {
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      if (range_mat(r, c) < FLT_MAX) {
+        row_has_data[r] = true;
+        break;
+      }
+    }
+  }
+
+  // Linearly interpolate each completely empty row in range space from nearest
+  // non-empty rows below and above, then map to BGR with rangeToBGR()
+  for (int r = 0; r < _vertical_scans; ++r) {
+    if (row_has_data[r]) {
+      continue;
+    }
+
+    int r_below = r - 1;
+    while (r_below >= 0 && !row_has_data[r_below]) {
+      --r_below;
+    }
+
+    int r_above = r + 1;
+    while (r_above < _vertical_scans && !row_has_data[r_above]) {
+      ++r_above;
+    }
+
+    // Do not extrapolate outside the sensor's vertical FOV
+    if (r_below < 0 || r_above >= _vertical_scans) {
+      continue;
+    }
+
+    const float alpha = static_cast<float>(r - r_below) / static_cast<float>(r_above - r_below);
+    const int img_row = _vertical_scans - 1 - r;
+
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      const float d_below = range_mat(r_below, c);
+      const float d_above = range_mat(r_above, c);
+      if (d_below < FLT_MAX && d_above < FLT_MAX) {
+        const float interp_range = d_below + alpha * (d_above - d_below);
+        projected_image.at<cv::Vec3b>(img_row, c) =
+          image_projection_utils::rangeToBGR(interp_range, range_span_);
+      }
+    }
+  }
+
+  // Also fill partial single-row vertical dropouts (e.g., Hesai JT128 odd-ring
+  // close-range blind zone) when immediate vertical neighbors belong to a
+  // continuous surface.
+  for (int r = 1; r < _vertical_scans - 1; ++r) {
+    if (!row_has_data[r]) {
+      continue;
+    }
+    const int img_row = _vertical_scans - 1 - r;
+    for (int c = 0; c < _horizontal_scans; ++c) {
+      if (range_mat(r, c) < FLT_MAX) {
+        continue;
+      }
+      const float d_below = range_mat(r - 1, c);
+      const float d_above = range_mat(r + 1, c);
+      if (d_below < FLT_MAX && d_above < FLT_MAX) {
+        const float max_diff = std::max(0.5f, 0.1f * std::min(d_below, d_above));
+        if (std::fabs(d_above - d_below) <= max_diff) {
+          const float interp_range = 0.5f * (d_below + d_above);
+          projected_image.at<cv::Vec3b>(img_row, c) =
+            image_projection_utils::rangeToBGR(interp_range, range_span_);
+        }
+      }
+    }
+  }
 }
 
 pcl::PointCloud<PointType>::Ptr ImageProjectionTool::filterPointCloud(const pcl::PointCloud<PointType>& cloud_in) {
@@ -812,8 +909,172 @@ void ImageProjectionTool::publishProjectedPointClouds() {
   }
 }
 
+void ImageProjectionTool::selectAllFilteredPoints() {
+  selected_cloud_->clear();
+  selection_undo_stack_.clear();
+  if (projected_pc_queue_.empty()) {
+    RCLCPP_WARN(this->get_logger(), "Select All skipped: no projected point clouds available.");
+    return;
+  }
+
+  for (size_t i = 0; i < projected_pc_queue_.size(); ++i) {
+    pcl::PointCloud<PointType>::Ptr cloud_filtered = filterPointCloud(projected_pc_queue_[i]);
+    *selected_cloud_ += *cloud_filtered;
+  }
+
+  sensor_msgs::msg::PointCloud2 selected_msg;
+  pcl::toROSMsg(*selected_cloud_, selected_msg);
+  selected_msg.header = _seg_msg.header;
+  _pub_selected_points->publish(selected_msg);
+  RCLCPP_INFO(this->get_logger(), "Select All: selected %lu filtered points.", selected_cloud_->points.size());
+}
+
+void ImageProjectionTool::removeSelectedPoints(
+    const pcl::PointCloud<PointType>::Ptr& remove_cloud,
+    const std::string& remove_frame_id) {
+  if (!remove_cloud || remove_cloud->points.empty() || selected_cloud_->points.empty()) {
+    return;
+  }
+
+  pcl::PointCloud<PointType>::Ptr remove_cloud_aligned(new pcl::PointCloud<PointType>());
+  if (!remove_frame_id.empty() &&
+      !_seg_msg.header.frame_id.empty() &&
+      remove_frame_id != _seg_msg.header.frame_id &&
+      tf2Buffer_) {
+    try {
+      geometry_msgs::msg::TransformStamped tf_target_from_remove =
+          tf2Buffer_->lookupTransform(_seg_msg.header.frame_id, remove_frame_id, tf2::TimePointZero);
+      Eigen::Affine3d tf_eigen = tf2::transformToEigen(tf_target_from_remove);
+      pcl::transformPointCloud(*remove_cloud, *remove_cloud_aligned, tf_eigen);
+    } catch (const tf2::TransformException& e) {
+      RCLCPP_WARN(
+          this->get_logger(),
+          "Failed to transform removal cloud from %s to %s (%s); using raw coordinates.",
+          remove_frame_id.c_str(), _seg_msg.header.frame_id.c_str(), e.what());
+      *remove_cloud_aligned = *remove_cloud;
+    }
+  } else {
+    *remove_cloud_aligned = *remove_cloud;
+  }
+
+  pcl::PointCloud<PointType>::Ptr valid_remove_cloud(new pcl::PointCloud<PointType>());
+  valid_remove_cloud->points.reserve(remove_cloud_aligned->points.size());
+  for (const auto& pt : remove_cloud_aligned->points) {
+    if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
+      valid_remove_cloud->points.push_back(pt);
+    }
+  }
+  if (valid_remove_cloud->points.empty()) {
+    return;
+  }
+
+  pcl::KdTreeFLANN<PointType> kdtree;
+  kdtree.setInputCloud(valid_remove_cloud);
+  std::vector<int> point_idx(1);
+  std::vector<float> point_sq_dist(1);
+
+  pcl::PointCloud<PointType>::Ptr remaining_cloud(new pcl::PointCloud<PointType>());
+  remaining_cloud->points.reserve(selected_cloud_->points.size());
+  size_t removed_count = 0;
+
+  for (const auto& pt : selected_cloud_->points) {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+      continue;
+    }
+    if (kdtree.nearestKSearch(pt, 1, point_idx, point_sq_dist) > 0 && point_sq_dist[0] < 1e-4f) {
+      ++removed_count;
+    } else {
+      remaining_cloud->points.push_back(pt);
+    }
+  }
+
+  if (removed_count == 0) {
+    RCLCPP_INFO(this->get_logger(), "Remove points: no matching points found in current selection.");
+    return;
+  }
+
+  constexpr size_t kMaxUndoHistory = 20;
+  if (selection_undo_stack_.size() >= kMaxUndoHistory) {
+    selection_undo_stack_.pop_front();
+  }
+  selection_undo_stack_.push_back(*selected_cloud_);
+
+  remaining_cloud->width = static_cast<uint32_t>(remaining_cloud->points.size());
+  remaining_cloud->height = 1;
+  remaining_cloud->is_dense = true;
+  *selected_cloud_ = *remaining_cloud;
+
+  sensor_msgs::msg::PointCloud2 selected_msg;
+  pcl::toROSMsg(*selected_cloud_, selected_msg);
+  selected_msg.header = _seg_msg.header;
+  _pub_selected_points->publish(selected_msg);
+
+  RCLCPP_INFO(
+      this->get_logger(),
+      "Removed %zu points from selection (%zu remaining).",
+      removed_count, selected_cloud_->points.size());
+}
+
+bool ImageProjectionTool::undoLastRemoval() {
+  if (selection_undo_stack_.empty()) {
+    RCLCPP_INFO(this->get_logger(), "Undo removal: no removal history available.");
+    return false;
+  }
+
+  *selected_cloud_ = selection_undo_stack_.back();
+  selection_undo_stack_.pop_back();
+
+  sensor_msgs::msg::PointCloud2 selected_msg;
+  pcl::toROSMsg(*selected_cloud_, selected_msg);
+  selected_msg.header = _seg_msg.header;
+  _pub_selected_points->publish(selected_msg);
+
+  RCLCPP_INFO(
+      this->get_logger(),
+      "Undo removal: restored selection with %zu points.",
+      selected_cloud_->points.size());
+  return true;
+}
+
+void ImageProjectionTool::clearSelectedProjection() {
+  selected_cloud_->clear();
+  selection_undo_stack_.clear();
+  projected_selected_stack_result_.release();
+
+  sensor_msgs::msg::PointCloud2 empty_msg;
+  pcl::toROSMsg(*selected_cloud_, empty_msg);
+  empty_msg.header = _seg_msg.header;
+  _pub_selected_points->publish(empty_msg);
+
+  if (!projected_pc_queue_.empty()) {
+    cv::Mat blank_image = cv::Mat::zeros(
+      _vertical_scans * static_cast<int>(projected_pc_queue_.size()),
+      _horizontal_scans,
+      CV_8UC3);
+    cv_bridge::CvImage img_bridge;
+    img_bridge.image = blank_image;
+    img_bridge.encoding = sensor_msgs::image_encodings::TYPE_8UC3;
+    sensor_msgs::msg::Image::SharedPtr msg = img_bridge.toImageMsg();
+    _pub_projected_selected_image->publish(*msg);
+  }
+}
+
 void ImageProjectionTool::projectImageBySelection() {
-  if (selected_cloud_->points.empty() || projected_pc_queue_.empty()) {
+  if (projected_pc_queue_.empty()) {
+    return;
+  }
+
+  if (selected_cloud_->points.empty()) {
+    projected_selected_stack_result_.release();
+    cv::Mat blank_image = cv::Mat::zeros(
+      _vertical_scans * static_cast<int>(projected_pc_queue_.size()),
+      _horizontal_scans,
+      CV_8UC3);
+    cv_bridge::CvImage img_bridge;
+    img_bridge.image = blank_image;
+    img_bridge.encoding = sensor_msgs::image_encodings::TYPE_8UC3;
+    sensor_msgs::msg::Image::SharedPtr msg = img_bridge.toImageMsg();
+    _pub_projected_selected_image->publish(*msg);
     return;
   }
 
@@ -1033,6 +1294,8 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
     std::deque<cv::Mat> perturbed_image_queue;
     for (const auto& pc : projected_pc_queue_) {
       cv::Mat perturbed_image(_vertical_scans, _horizontal_scans, CV_8UC3, cv::Scalar(0, 0, 0));
+      Eigen::MatrixXf perturbed_range_mat(_vertical_scans, _horizontal_scans);
+      perturbed_range_mat.fill(FLT_MAX);
       for (int rowIdn = 0; rowIdn < _vertical_scans; ++rowIdn) {
         int img_row = _vertical_scans - 1 - rowIdn;
         for (int viscolumnIdn = 0; viscolumnIdn < _horizontal_scans; ++viscolumnIdn) {
@@ -1048,10 +1311,12 @@ void ImageProjectionTool::autoLabelProjectedIntensityImages(int ptb_number) {
           }
 
           float perturbed_range = pt.intensity + sample_noise();
+          perturbed_range_mat(rowIdn, viscolumnIdn) = perturbed_range;
           perturbed_image.at<cv::Vec3b>(img_row, viscolumnIdn) =
             image_projection_utils::rangeToBGR(perturbed_range, range_span_);
         }
       }
+      fillEmptyRowsByInterpolation(perturbed_image, perturbed_range_mat);
       perturbed_image_queue.push_back(perturbed_image);
     }
 

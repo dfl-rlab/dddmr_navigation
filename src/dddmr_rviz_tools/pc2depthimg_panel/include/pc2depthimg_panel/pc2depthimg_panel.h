@@ -13,6 +13,8 @@
 #include <QFormLayout>
 #include <QMessageBox>
 #include <QSlider>
+#include <QDoubleSpinBox>
+#include <QSignalBlocker>
 
 #include "rclcpp/rclcpp.hpp"
 #include <rviz_common/display_context.hpp>
@@ -36,6 +38,8 @@
 #include "std_msgs/msg/float32.hpp"
 
 //@ for mkdir
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
@@ -61,7 +65,17 @@ namespace pc2depthimg_panel
     QPushButton *resume_btn_;
     QPushButton *next_frame_btn_;
     QPushButton *export_selection_btn_;
+    QPushButton *select_all_btn_;
     QPushButton *clear_selection_btn_;
+
+    QDoubleSpinBox *bbox_resolution_spin_;
+    double bbox_resolution_{0.1};
+    double xmax_m_{50.0};
+    double xmin_m_{-50.0};
+    double ymax_m_{50.0};
+    double ymin_m_{-50.0};
+    double zmax_m_{50.0};
+    double zmin_m_{-50.0};
 
     QSlider *xmax_slider_;
     QLabel *xmax_value_;
@@ -87,6 +101,11 @@ namespace pc2depthimg_panel
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr zmin_pub_;
 
     rclcpp::Clock::SharedPtr clock_;
+
+    int decimalsForResolution(double resolution) const;
+    void updateSliderRangeAndValue(
+      QSlider *slider, QLabel *val_label, double &current_meters,
+      const rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr &pub);
     
   // Here we declare some internal slots.
   protected Q_SLOTS:
@@ -95,7 +114,9 @@ namespace pc2depthimg_panel
     void resume();
     void nextFrame();
     void exportCurrentSelection();
+    void selectAll();
     void clearSelection();
+    void setBboxResolution(double resolution);
     void setXmaxValue();
     void setXminValue();
     void setYmaxValue();

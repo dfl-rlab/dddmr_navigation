@@ -56,6 +56,12 @@ class ImageProjectionTool : public rclcpp::Node
     const std::map<std::string, std::string>& getLidarTopicMap() const { return lidar_topic_map_; }
     pcl::PointCloud<PointType>::Ptr filterPointCloud(const pcl::PointCloud<PointType>& cloud_in);
     void publishProjectedPointClouds();
+    void selectAllFilteredPoints();
+    void removeSelectedPoints(
+      const pcl::PointCloud<PointType>::Ptr& remove_cloud,
+      const std::string& remove_frame_id = "");
+    bool undoLastRemoval();
+    void clearSelectedProjection();
     void projectImageBySelection();
     void exportProjectedImages();
     void autoLabelProjectedIntensityImages(int ptb_number);
@@ -88,6 +94,8 @@ class ImageProjectionTool : public rclcpp::Node
     bool mergeInputClouds(pcl::PointCloud<PointType>::Ptr& merged_cloud, std_msgs::msg::Header& merged_header);
     void resetParameters();
     void projectPointCloud();
+    void fillEmptyRowsByInterpolation(cv::Mat& projected_image);
+    void fillEmptyRowsByInterpolation(cv::Mat& projected_image, const Eigen::MatrixXf& range_mat);
     
     pcl::PointCloud<PointType>::Ptr _laser_cloud_in;
 
@@ -133,6 +141,7 @@ class ImageProjectionTool : public rclcpp::Node
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr _pub_full_info_cloud;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_merged_cloud_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr _pub_selected_points;
 
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr _pub_projected_image;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr _pub_projected_selected_image;
@@ -173,6 +182,7 @@ class ImageProjectionTool : public rclcpp::Node
     std::deque<cv::Mat> projected_image_queue_;
     std::deque<cv::Mat> projected_intensity_image_queue_;
     std::deque<pcl::PointCloud<PointType>> projected_pc_queue_;
+    std::deque<pcl::PointCloud<PointType>> selection_undo_stack_;
     
     double sensor_install_pitch_;
     double ground_slope_tolerance_, ground_dz_tolerance_;
@@ -207,6 +217,7 @@ class ImageProjectionTool : public rclcpp::Node
     int auto_label_boundary_kernel_width_;
     int auto_label_boundary_kernel_height_;
     std::string auto_label_boundary_kernel_shape_;
+    bool enable_perturbation_;
 
     float range_span_{image_projection_utils::kDefaultRangeSpan};
 

@@ -60,4 +60,14 @@
     </description>
   </class>
 
+  <class
+    name="dddmr_rviz_default_plugins/RemovePointCloud"
+    type="dddmr_rviz_default_plugins::tools::PointCloudRemovalTool"
+    base_class_type="rviz_common::Tool"
+  >
+    <description>
+      Remove points from the currently selected point cloud
+    </description>
+  </class>
+
 </library>

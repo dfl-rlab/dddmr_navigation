@@ -292,6 +292,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /clicked_point
     - Class: dddmr_rviz_default_plugins/SelectPointCloud
+    - Class: dddmr_rviz_default_plugins/RemovePointCloud
   Transformation:
     Current:
       Class: rviz_default_plugins/TF

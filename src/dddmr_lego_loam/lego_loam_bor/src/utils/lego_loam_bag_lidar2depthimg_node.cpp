@@ -1,10 +1,12 @@
 #include "imageProjectionTool.h"
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include "rclcpp/rclcpp.hpp"
 
 // ROS bag
@@ -35,6 +37,11 @@ class BagReader : public rclcpp::Node
     std::string operation_command_;
     bool next_frame_{false};
     bool export_current_selection_{false};
+    bool select_all_{false};
+    bool clear_selection_{false};
+    bool selection_dirty_{false};
+    int undo_remove_count_{0};
+    std::deque<std::pair<pcl::PointCloud<PointType>::Ptr, std::string>> pending_removals_;
     std::map<std::string, rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr> raw_point_cloud_pub_map_;
     std::string bag_format_;
     pcl::PointCloud<PointType>::Ptr selected_cloud_;
@@ -52,6 +59,10 @@ class BagReader : public rclcpp::Node
     void operationCommandCb(const std_msgs::msg::String::SharedPtr msg);
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_selected_points_;
     void selectedPointsCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_removed_points_;
+    void removedPointsCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_removal_command_;
+    void removalCommandCb(const std_msgs::msg::String::SharedPtr msg);
     rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr sub_xmax_;
     rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr sub_xmin_;
     rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr sub_ymax_;
@@ -88,6 +99,12 @@ BagReader::BagReader(std::shared_ptr<ImageProjectionTool> ip):Node("bag_reader")
   sub_selected_points_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
         "point_cloud_selection/selected_points", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable(),
         std::bind(&BagReader::selectedPointsCb, this, std::placeholders::_1));
+  sub_removed_points_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        "point_cloud_removal/removed_points", rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
+        std::bind(&BagReader::removedPointsCb, this, std::placeholders::_1));
+  sub_removal_command_ = this->create_subscription<std_msgs::msg::String>(
+        "point_cloud_removal/command", rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
+        std::bind(&BagReader::removalCommandCb, this, std::placeholders::_1));
   auto qos_tl = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
   sub_xmax_ = this->create_subscription<std_msgs::msg::Float32>(
         "pc2depthimg/xmax", qos_tl, std::bind(&BagReader::xmaxCb, this, std::placeholders::_1));
@@ -117,12 +134,35 @@ void BagReader::operationCommandCb(const std_msgs::msg::String::SharedPtr msg){
   else if(msg->data == "export_current_selection"){
     export_current_selection_ = true;
   }
+  else if(msg->data == "select_all"){
+    select_all_ = true;
+  }
+  else if(msg->data == "clear_selection"){
+    clear_selection_ = true;
+  }
 }
 
 void BagReader::selectedPointsCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg){
   selected_cloud_->clear();
   pcl::fromROSMsg(*msg, *selected_cloud_);
+  selection_dirty_ = true;
   RCLCPP_INFO(this->get_logger(), "Received selected points: %lu", selected_cloud_->points.size());
+}
+
+void BagReader::removedPointsCb(const sensor_msgs::msg::PointCloud2::SharedPtr msg){
+  pcl::PointCloud<PointType>::Ptr remove_cloud(new pcl::PointCloud<PointType>());
+  pcl::fromROSMsg(*msg, *remove_cloud);
+  if (!remove_cloud->points.empty()) {
+    pending_removals_.emplace_back(remove_cloud, msg->header.frame_id);
+    RCLCPP_INFO(this->get_logger(), "Received points to remove: %lu", remove_cloud->points.size());
+  }
+}
+
+void BagReader::removalCommandCb(const std_msgs::msg::String::SharedPtr msg){
+  if (msg->data == "undo") {
+    ++undo_remove_count_;
+    RCLCPP_INFO(this->get_logger(), "Received point_cloud_removal command: undo");
+  }
 }
 
 void BagReader::xmaxCb(const std_msgs::msg::Float32::SharedPtr msg){ xmax_ = msg->data; ip_->xmax_ = xmax_; ip_->publishProjectedPointClouds(); }
@@ -208,14 +248,50 @@ int main(int argc, char** argv) {
     
     if(BR->pause_mapping_){
       rclcpp::spin_some(BR);
-      *IP->selected_cloud_ = *BR->selected_cloud_;
       IP->xmax_ = BR->xmax_;
       IP->xmin_ = BR->xmin_;
       IP->ymax_ = BR->ymax_;
       IP->ymin_ = BR->ymin_;
       IP->zmax_ = BR->zmax_;
       IP->zmin_ = BR->zmin_;
-      IP->projectImageBySelection();
+      if(BR->select_all_){
+        IP->selectAllFilteredPoints();
+        *BR->selected_cloud_ = *IP->selected_cloud_;
+        BR->select_all_ = false;
+        BR->selection_dirty_ = true;
+      }
+      if(!BR->pending_removals_.empty()){
+        *IP->selected_cloud_ = *BR->selected_cloud_;
+        while(!BR->pending_removals_.empty()){
+          auto removal = BR->pending_removals_.front();
+          BR->pending_removals_.pop_front();
+          IP->removeSelectedPoints(removal.first, removal.second);
+        }
+        *BR->selected_cloud_ = *IP->selected_cloud_;
+        BR->selection_dirty_ = true;
+      }
+      if(BR->undo_remove_count_ > 0){
+        while(BR->undo_remove_count_ > 0){
+          --BR->undo_remove_count_;
+          if(IP->undoLastRemoval()){
+            *BR->selected_cloud_ = *IP->selected_cloud_;
+            BR->selection_dirty_ = true;
+          }
+        }
+      }
+      if(BR->clear_selection_){
+        BR->selected_cloud_->clear();
+        BR->pending_removals_.clear();
+        BR->undo_remove_count_ = 0;
+        IP->clearSelectedProjection();
+        BR->clear_selection_ = false;
+        BR->selection_dirty_ = false;
+      }
+      if(BR->selection_dirty_){
+        *IP->selected_cloud_ = *BR->selected_cloud_;
+        IP->projectImageBySelection();
+        BR->selection_dirty_ = false;
+      }
       if(BR->export_current_selection_){
         IP->exportProjectedImages();
         BR->export_current_selection_ = false;
@@ -288,6 +364,9 @@ int main(int argc, char** argv) {
         rclcpp::spin_some(BR);
       }
       IP->cloudHandler();
+      if (!BR->selected_cloud_->points.empty()) {
+        BR->selection_dirty_ = true;
+      }
     }
     //@ calculate bag time and wall ime
     double bag_time_diff = (BR->current_odom_stamp_ - BR->first_odom_stamp_).seconds();
