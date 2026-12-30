@@ -71,6 +71,9 @@ MultiImageProjection::MultiImageProjection(std::string name, Channel<ProjectionO
   pub_objects_excluding_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>
       ("objects_excluding_cloud", 1);
 
+  pub_moving_object_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>
+      ("moving_object_cloud", 1);
+
   pub_merged_cloud_ = this->create_publisher<sensor_msgs::msg::PointCloud2>
       ("merged_cloud", 1);
   
@@ -1831,6 +1834,7 @@ void MultiImageProjection::publishClouds() {
   PublishCloud(_pub_ground_cloud, ds_patched_ground_);
   PublishCloud(_pub_segmented_cloud_pure, _segmented_cloud_pure);
   PublishCloud(pub_objects_excluding_cloud_, objects_excluding_cloud_);
+  PublishCloud(pub_moving_object_cloud_, yolo_labelled_point_cloud_);
   //PublishCloud(_pub_full_info_cloud, _full_info_cloud);
   if (_pub_segmented_cloud_info->get_subscription_count() != 0) {
     _pub_segmented_cloud_info->publish(_seg_msg);

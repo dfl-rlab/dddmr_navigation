@@ -137,6 +137,7 @@ class MultiImageProjection : public rclcpp::Node
     rclcpp::Publisher<cloud_msgs::msg::CloudInfo>::SharedPtr _pub_segmented_cloud_info;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr _pub_outlier_cloud;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_objects_excluding_cloud_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_moving_object_cloud_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_merged_cloud_;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr _pub_projected_image;
     
